@@ -1,5 +1,6 @@
 import { openSeal, utf8 } from './security.ts';
 import { all, changed, one, run } from './storage.ts';
+import { summarizeWithWorkersAi } from './workers-ai.ts';
 
 export const providers = Object.freeze({
   deepseek: { label: 'DeepSeek', endpoint: 'https://api.deepseek.com/chat/completions', defaultModel: 'deepseek-flash' },
@@ -91,8 +92,12 @@ export async function summarize(env, options) {
   let row = personal;
   let reservation;
   const messages = [{ role: 'system', content: instructions[kind] }, { role: 'user', content: text }];
-  if (chat && (await one(env, 'SELECT blocked FROM chats WHERE id=?', chat))?.blocked) throw new ModelError('blocked');
-  if (!row && allowPool) {
+  const status = chat ? await one(env, 'SELECT blocked,pool_disabled,present FROM chats WHERE id=?', chat) : null;
+  if (chat && (!status?.present || status.blocked)) throw new ModelError('blocked');
+  const mayShare = allowPool && !status?.pool_disabled;
+  if (!row && mayShare) {
+    const shared = await summarizeWithWorkersAi(env, messages, chat);
+    if (shared) return shared;
     const candidates = await all(env, `SELECT * FROM credentials WHERE sharing=1 AND owner<>?
       AND (? IS NULL OR EXISTS(SELECT 1 FROM chats WHERE id=? AND blocked=0 AND pool_disabled=0))
       ORDER BY RANDOM() LIMIT 20`, owner, chat ?? null, chat ?? null);
@@ -105,7 +110,7 @@ export async function summarize(env, options) {
       }
     }
   }
-  if (!row) throw new ModelError(allowPool ? 'no_pool' : 'own_key');
+  if (!row) throw new ModelError(mayShare ? 'no_pool' : 'own_key');
   const current = await one(env, `SELECT * FROM credentials WHERE id=?${reservation ? ' AND sharing=1 AND version=?' : ' AND owner=?'}`, row.id, reservation ? row.version : owner);
   if (!current) throw new ModelError('own_key');
   if (chat) {
