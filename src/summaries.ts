@@ -3,6 +3,7 @@ import { all, changed, chatTag, identifyChat, identityOf, one, run, stmt } from 
 import { adminOf, botId, clip, escape, replyOptions, send, size } from './telegram.ts';
 import { modelMessage, summarize } from './models.ts';
 import { readMaterial, type Material } from './sources.ts';
+import { finishProcessingNotice, startProcessingNotice } from './processing-notices.ts';
 
 const minute = 60000;
 const hour = 60 * minute;
@@ -95,22 +96,34 @@ export async function manualSummary(env, owner: string, message, source: Materia
     return send(env, to, '内容不足 20 字，无法总结。', reply);
   }
   const now = Date.now();
+  let notice: Awaited<ReturnType<typeof startProcessingNotice>> = null;
+  let answer: string;
+  let options: typeof reply & { parse_mode?: 'HTML' } = reply;
   try {
     const policy = chat ? await one(env, 'SELECT blocked,present,pool_disabled FROM chats WHERE id=?', chat) : null;
     if (chat && (!policy?.present || policy.blocked)) return;
+    notice = await startProcessingNotice(env, message).catch(() => null);
     const canReadChat = !chat || await adminOf(env, to, botId(env)).catch(() => false);
     const groupPoolAllowed = !chat || (canReadChat && !policy.pool_disabled && !await dense(env, chat, now - hour, now + 1000, size(source.text)));
     const { text, notes } = await readMaterial(env, source, groupPoolAllowed, chat);
-    if (!text.trim()) return send(env, to, notes.join('\n') || '这条消息没有可读取的内容，请转发完整正文或附件。', reply);
-    if (size(text) < 20 && ['文字', '引用片段', '文件'].includes(source.type)) {
-      return send(env, to, ['内容不足 20 字，无法总结。', ...notes].join('\n'), reply);
+    if (!text.trim()) {
+      answer = notes.join('\n') || '这条消息没有可读取的内容，请转发完整正文或附件。';
+    } else if (size(text) < 20 && ['文字', '引用片段', '文件'].includes(source.type)) {
+      answer = ['内容不足 20 字，无法总结。', ...notes].join('\n');
+    } else {
+      const allowPool = groupPoolAllowed && (!chat || !await dense(env, chat, now - hour, now + 1000, size(text)));
+      const output = await summarize(env, { owner, credential: 'auto', allowPool, chat, text: redact(text), kind: 'single' });
+      const suffix = notes.length ? `\n\n${notes.map(escape).join('\n')}` : '';
+      answer = `${renderSingle(output)}${suffix}`;
+      options = { ...reply, parse_mode: 'HTML' };
     }
-    const allowPool = groupPoolAllowed && (!chat || !await dense(env, chat, now - hour, now + 1000, size(text)));
-    const output = await summarize(env, { owner, credential: 'auto', allowPool, chat, text: redact(text), kind: 'single' });
-    const suffix = notes.length ? `\n\n${notes.map(escape).join('\n')}` : '';
-    return send(env, to, `${renderSingle(output)}${suffix}`, { ...reply, parse_mode: 'HTML' });
   } catch (error) {
-    return send(env, to, modelMessage(error), reply);
+    answer = modelMessage(error);
+  }
+  try {
+    return await send(env, to, answer, options);
+  } finally {
+    if (notice) await finishProcessingNotice(env, notice).catch(() => {});
   }
 }
 
