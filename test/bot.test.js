@@ -120,7 +120,7 @@ test("voice transcription and document conversion feed extracted content into th
       return [{ format: "text", data: "PDF 内容" }];
     },
   };
-  const env = { TG_BOT_TOKEN: "test", AI: ai };
+  const env = { TG_BOT_TOKEN: "123456:example_test_token", AI: ai };
   const voice = await readSource(env, { file: { id: "voice", kind: "audio" } });
   assert.equal(await summarize(env, "语音", voice.text, voice.notes), "总结\n转写的重点");
   const pdf = await readSource(env, { file: { id: "pdf", kind: "document", name: "file.pdf", mime: "application/pdf" } });
