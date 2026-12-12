@@ -56,6 +56,60 @@ test("cross-chat references without a body request forwarding", () => {
   assert.equal(job.source, undefined);
 });
 
+test("a forwarded Source link preserves the original UTF-16 offsets", () => {
+  const text = "📝 标题\n\n▎Source";
+  const job = makeJob(update({
+    text,
+    forward_origin: { type: "channel" },
+    entities: [{ type: "text_link", offset: text.indexOf("Source"), length: 6, url: "https://example.com/article" }],
+    link_preview_options: { url: "https://example.com/unrelated" },
+  }), config);
+  assert.deepEqual(job.source.article, { url: "https://example.com/article", only: true });
+});
+
+test("a bare URL or Source-only title is never treated as an article body", async (t) => {
+  const read = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 403 }));
+  const text = "标题\n\n▎Source";
+  const missing = makeJob(update({ text, forward_origin: { type: "channel" } }), config).source;
+  const withoutUrl = await readSource({}, missing);
+  assert.equal(withoutUrl.text, "");
+  assert.match(withoutUrl.notes.join(), /没有提供/);
+  assert.equal(read.mock.callCount(), 0);
+
+  const url = "https://example.com/article";
+  const source = makeJob(update({
+    text: "/summary",
+    reply_to_message: { text: url, entities: [{ type: "url", offset: 0, length: url.length }] },
+  }), config).source;
+  const blocked = await readSource({}, source);
+  assert.equal(blocked.text, "");
+  assert.match(blocked.notes.join(), /未能读取/);
+  assert.equal(read.mock.callCount(), 1);
+});
+
+test("article redirects are revalidated and a returned public body is used", async (t) => {
+  const body = "这是网页正文。".repeat(18);
+  const fetchMock = t.mock.method(globalThis, "fetch", async (url, request) => {
+    assert.equal(request.redirect, "manual");
+    switch (url.pathname) {
+      case "/redirect":
+        return new Response(null, { status: 302, headers: { location: "https://127.0.0.1/private" } });
+      case "/public":
+        return new Response(null, { status: 302, headers: { location: "/article" } });
+      case "/article":
+        return new Response(body, { headers: { "content-type": "text/plain; charset=utf-8" } });
+      default:
+        assert.fail("Unexpected outbound request");
+    }
+  });
+  const refused = await readSource({}, { text: "标题", article: { url: "https://example.com/redirect", only: true } });
+  assert.equal(refused.text, "");
+  assert.equal(fetchMock.mock.callCount(), 1);
+  const accepted = await readSource({}, { text: "标题", article: { url: "https://example.com/public", only: true } });
+  assert.ok(accepted.text.startsWith(body));
+  assert.match(accepted.notes.join(), /网页内容/);
+});
+
 test("summarizes a forwarded command as text and requires an explicit trigger in groups", () => {
   const forwarded = { text: "/help", forward_origin: { type: "channel" } };
   assert.equal(makeJob(update(forwarded), config).source.text, "/help");

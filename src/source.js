@@ -1,3 +1,5 @@
+import { articleReference } from "./article.js";
+
 const CONVERTIBLE_TYPES = {
   pdf: "application/pdf",
   docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -128,11 +130,15 @@ export function makeJob(update, env) {
   }
   if (name === "start" || name === "help") {
     const processing = env.DEEPSEEK_API_KEY ? "摘要由 DeepSeek 生成，附件由 Cloudflare Workers AI 解析" : "提交的内容由 Cloudflare Workers AI 处理";
-    return { ...job, reply: `转发一条消息给我，或回复目标消息发送 ${isPrivate ? "/summary" : "/summary@" + username}。选中部分文字引用时，我只读选中的片段。${processing}。\n用 /id 查看你的 Telegram ID 和当前聊天 ID。` };
+    return { ...job, reply: `转发一条消息给我，或回复目标消息发送 ${isPrivate ? "/summary" : "/summary@" + username}。选中文字引用时，我读取所选片段。引用或转发文章链接时，我会尝试读取公开网页。${processing}。\n用 /id 查看你的 Telegram ID 和当前聊天 ID。` };
   }
 
   if (!forward && message.quote?.text?.trim()) {
-    return { ...job, source: { text: message.quote.text.trim(), type: "引用片段" } };
+    const { text, entities } = message.quote;
+    const article = articleReference(text, entities);
+    const source = { text: text.trim(), type: "引用片段" };
+    if (article?.only) source.article = article;
+    return { ...job, source };
   }
 
   const target = forward ? message : message.reply_to_message ?? message.external_reply;
@@ -140,7 +146,14 @@ export function makeJob(update, env) {
     return { ...job, reply: "请回复想总结的消息，或直接转发到机器人私聊。" };
   }
   const source = messageSource(target);
-  if (!source.text && !source.file) {
+  const article = articleReference(
+    target.text ?? target.caption ?? "",
+    target.text == null ? target.caption_entities : target.entities,
+    target.link_preview_options,
+    target.reply_markup,
+  );
+  if (article) source.article = article;
+  if (!source.text && !source.file && !source.article?.url) {
     return { ...job, reply: source.note ?? (message.external_reply
       ? "Telegram 没有提供这条跨聊天引用的正文。请选中正文引用，或把原消息转发给我。"
       : "这条消息没有可读的内容。可以发文字、图片、语音或支持的文档。") };
