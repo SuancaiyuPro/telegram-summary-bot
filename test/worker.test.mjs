@@ -14,7 +14,7 @@ import { defaultSummaryPrompt } from '../src/prompts.ts';
 import { publicArticleUrl, readArticle } from '../src/articles.ts';
 import { summarySource } from '../src/sources.ts';
 
-const migration = ['0001_initial.sql', '0002_webhook_registration.sql', '0003_workers_ai_pool.sql', '0004_summary_prompts.sql', '0005_processing_notices.sql'].map(name => readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8')).join('\n');
+const migration = ['0001_initial.sql', '0002_webhook_registration.sql', '0003_workers_ai_pool.sql', '0004_summary_prompts.sql', '0005_processing_notices.sql', '0006_bot_policy.sql'].map(name => readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8')).join('\n');
 const person = { id: 4100000001, first_name: 'Check user', username: 'test_integration_user' };
 const other = { id: 4100000002, first_name: 'Other', username: 'test_other_user' };
 const group = { id: -1004100000003, type: 'supergroup', title: 'Test group identity' };
@@ -70,7 +70,8 @@ function fixture(t) {
     const parsed = new URL(url);
     const method = parsed.pathname.split('/').at(-1);
     const body = options.body && JSON.parse(options.body);
-    const call = { host: parsed.hostname, method, body, authorization: options.headers?.Authorization };
+    const call = { host: parsed.hostname, path: parsed.pathname, method, body, authorization: options.headers?.Authorization,
+      geminiKey: options.headers?.['x-goog-api-key'], redirect: options.redirect, cache: options.cache };
     calls.push(call);
     if (pages.has(parsed.href)) {
       const { text, headers, status } = pages.get(parsed.href);
@@ -132,12 +133,13 @@ function fixture(t) {
     await Promise.all(jobs);
   };
   const lastText = () => calls.filter(call => ['sendMessage', 'editMessageText'].includes(call.method)).at(-1)?.body.text;
+  const buttons = () => calls.filter(call => call.body?.reply_markup).at(-1)?.body.reply_markup.inline_keyboard.flat() ?? [];
   const row = (sql, ...args) => database.prepare(sql).get(...args);
   async function form(who, token, key = fakeKey, extra = {}) {
     const data = { token, initData: initData(env.BOT_TOKEN, who), key, provider: 'deepseek', label: 'Test summary key', model: '', ...extra };
     return worker.fetch(new Request(`${env.PUBLIC_ORIGIN}/key`, { method: 'POST', headers: { Origin: env.PUBLIC_ORIGIN, 'Content-Type': 'application/json' }, body: JSON.stringify(data) }), env, {});
   }
-  return { database, env, calls, status, webhook, files, pages, faults, update, message, callback, cron, row, lastText, form };
+  return { database, env, calls, status, webhook, files, pages, faults, update, message, callback, cron, row, lastText, form, buttons };
 }
 
 function initData(token, user, time = Math.floor(now() / 1000)) {
@@ -148,15 +150,171 @@ function initData(token, user, time = Math.floor(now() / 1000)) {
   return new URLSearchParams({ ...values, hash }).toString();
 }
 
-async function addKey(app, who, key = fakeKey) {
+async function addKey(app, who, key = fakeKey, extra = {}) {
   await app.message(who, '/start');
   await app.callback(who, 'add');
   const ui = app.calls.filter(call => call.body?.reply_markup).at(-1).body.reply_markup.inline_keyboard;
   const token = new URL(ui[0][0].web_app.url).searchParams.get('s');
-  const response = await app.form(who, token, key);
+  const response = await app.form(who, token, key, extra);
   assert.equal(response.status, 201);
   return token;
 }
+
+test('global policy is permission checked, applies on new updates, and can be undone', async t => {
+  const app = fixture(t);
+  await addKey(app, person);
+  await app.message(other, '/start');
+  await app.callback(other, 'limitsset:enabled.0');
+  assert.match(app.lastText(), /需要机器人管理员权限/);
+  assert.equal(app.row('SELECT count(*) AS total FROM bot_policy').total, 0);
+
+  await app.callback(person, 'ad');
+  assert.ok(app.buttons().some(button => button.callback_data === 'limits'));
+  await app.callback(person, 'limitsset:enabled.0');
+  const undo = app.buttons().find(button => button.text === '撤销').callback_data;
+  assert.equal(app.row("SELECT value FROM bot_policy WHERE key='enabled'").value, 0);
+  await app.callback(other, undo);
+  const tale = '今天办公室讨论了一个新项目，成员计划下周五之前提交完整报告。';
+  await app.message(other, tale);
+  assert.match(app.lastText(), /管理员已暂停机器人服务/);
+  await app.message(person, tale, { chat: group });
+  assert.equal(app.row('SELECT count(*) AS total FROM chat_events').total, 0);
+  assert.ok(!app.calls.some(call => call.method === 'completions'));
+
+  await app.callback(person, undo);
+  assert.match(app.lastText(), /已撤销/);
+  await app.callback(person, 'limitsedit:minText');
+  await app.message(person, '40');
+  assert.match(app.lastText(), /40 字/);
+  assert.ok(app.buttons().some(button => button.text === '重新编辑'));
+  await app.message(person, tale);
+  assert.match(app.lastText(), /内容不足 40 字/);
+
+  await app.callback(person, 'limitsedit:scheduleMin');
+  await app.message(person, '180');
+  await app.callback(person, 'limitsedit:scheduleMax');
+  await app.message(person, '120');
+  assert.match(app.lastText(), /最短间隔是否超过最长间隔/);
+  assert.equal(app.row("SELECT count(*) AS total FROM bot_policy WHERE key='scheduleMax'").total, 0);
+  const chat = await identifyChat(app.env, group);
+  const owner = await tag(app.env, 'person', person.id);
+  await configure(app.env, chat, owner, { active: 1, mode: 'interval', setting: '10' });
+  await app.cron(now() + 60000);
+  const schedule = app.row('SELECT * FROM schedules WHERE chat=?', chat);
+  assert.equal(schedule.applied_interval, 180);
+  assert.equal(schedule.next_due, schedule.window_start + 180 * 60000);
+});
+
+test('contribution wizard saves only after the owner confirms and obeys the global cap', async t => {
+  const app = fixture(t);
+  await addKey(app, person);
+  const { id, cap } = app.row('SELECT * FROM credentials');
+  await app.callback(person, 'limitsedit:shareRequests');
+  await app.message(person, '20');
+  await app.callback(person, `budget:${id}`);
+  assert.match(app.lastText(), /选择每个周期的计量方式/);
+  await app.callback(person, `budgetunit:${id}.requests`);
+  await app.message(person, '21');
+  assert.match(app.lastText(), /当前范围 1–20 次/);
+  await app.message(person, '12');
+  const custom = app.buttons().find(button => button.text === '填写其他小时数');
+  await app.callback(person, custom.callback_data);
+  await app.message(person, '8');
+  assert.match(app.lastText(), /12 次[\s\S]*每 8 小时补满/);
+  const confirm = app.buttons().find(button => button.text === '确认保存').callback_data;
+  await app.callback(other, confirm);
+  assert.equal(app.row('SELECT cap FROM credentials').cap, cap);
+  await app.callback(person, confirm);
+  assert.equal(app.row('SELECT cap FROM credentials').cap, 12);
+  assert.equal(app.row('SELECT reset_hours FROM credentials').reset_hours, 8);
+  await app.callback(person, `share:${id}`);
+  assert.match(app.lastText(), /本周期还可使用 12 次/);
+});
+
+test('custom relay rejects unsafe destinations and isolates models, balance and key by owner', async t => {
+  const app = fixture(t);
+  await app.message(person, '/start');
+  await app.callback(person, 'add');
+  const token = new URL(app.buttons().find(button => button.web_app).web_app.url).searchParams.get('s');
+  const extras = { provider: 'custom', model: '', label: 'Relay', baseUrl: 'https://relay.example.org/openai/v1/', balancePath: '/api/account' };
+  const invalidBases = ['http://relay.example.org/v1', 'https://127.0.0.1/v1', 'https://[::1]/v1', 'https://gateway.home.arpa',
+    'https://relay.example.org/v1?token=1234', 'https://test:pass@relay.example.org', 'https://api.telegram.org/bot',
+    'https://relay.example.org:8443/v1', 'https://worker.example.test/', `https://relay.example.org/${fakeKey}`];
+  for (const baseUrl of invalidBases) assert.equal((await app.form(person, token, fakeKey, { ...extras, baseUrl })).status, 400);
+  assert.equal((await app.form(person, token, fakeKey, { ...extras, balancePath: '//other.example.org/api' })).status, 400);
+  assert.equal((await app.form(other, token, fakeKey, extras)).status, 409);
+  assert.equal((await app.form(person, token, fakeKey, extras)).status, 201);
+  assert.ok(!app.calls.some(call => call.host === 'relay.example.org'));
+  const row = app.row('SELECT * FROM credentials');
+  assert.ok(!row.sealed.includes(fakeKey) && !row.sealed.includes('relay.example.org'));
+  const encodedProvider = (path, value, status = 200, headers) => {
+    app.pages.set(`https://relay.example.org${path}`, { text: JSON.stringify(value), status, headers });
+  };
+  encodedProvider('/openai/v1/models', { data: [{ id: 'relay-model' }, { id: fakeKey }, { id: 'invalid model' }] });
+  encodedProvider('/api/account', { data: { available_balance: 3.25, currency: 'USD' } });
+  await app.callback(other, `models:${row.id}`);
+  assert.ok(!app.calls.some(call => call.host === 'relay.example.org'));
+  await app.callback(person, `models:${row.id}`);
+  const model = app.buttons().find(button => button.text === 'relay-model');
+  assert.ok(model);
+  assert.ok(!JSON.stringify(app.buttons()).includes(fakeKey));
+  await app.callback(other, model.callback_data);
+  assert.equal(app.row('SELECT version FROM credentials').version, row.version);
+  await app.callback(person, model.callback_data);
+  assert.match(app.lastText(), /模型已更新[\s\S]*3.25 USD/);
+  await app.callback(person, `modelinput:${row.id}`);
+  await app.message(person, 'relay-next');
+  assert.match(app.lastText(), /模型 relay-next/);
+  assert.ok(app.calls.filter(call => call.host === 'relay.example.org').every(call => call.redirect === 'error' &&
+    call.cache === 'no-store' && call.authorization === `Bearer ${fakeKey}`));
+  await app.callback(person, `startshare:${row.id}`);
+  assert.equal(app.row('SELECT sharing FROM credentials').sharing, 0);
+  encodedProvider('/openai/v1/chat/completions', { choices: [{ message: { content: `这是一段摘要 ${fakeKey}` } }] });
+  const sentence = '客户已经确认十二月的计划，项目团队需要在月底前提交一份说明书。';
+  await app.message(person, sentence);
+  assert.match(app.lastText(), /凭据已隐去/);
+  assert.ok(!app.lastText().includes(fakeKey));
+  assert.equal(app.calls.find(call => call.method === 'completions').body.model, 'relay-next');
+
+  app.database.prepare("UPDATE credentials SET sharing=1,github='public-sample'").run();
+  await app.callback(other, 'shared');
+  assert.doesNotMatch(app.lastText(), /自定义中转站/);
+  await app.callback(other, 'wall');
+  assert.ok(!JSON.stringify(app.buttons()).includes('public-sample'));
+  const requests = app.calls.filter(call => call.host === 'relay.example.org').length;
+  await app.message(other, sentence);
+  assert.match(app.lastText(), /没有可用的贡献 API/);
+  assert.equal(app.calls.filter(call => call.host === 'relay.example.org').length, requests);
+
+  encodedProvider('/api/account', { reflected: fakeKey }, 302, { Location: 'https://other.example.org/collect' });
+  await app.callback(person, `key:${row.id}`);
+  assert.match(app.lastText(), /余额暂不可用/);
+  assert.ok(!app.calls.some(call => call.host === 'other.example.org'));
+});
+
+test('built-in provider adapters display Kimi balance and select a Gemini text model', async t => {
+  const app = fixture(t);
+  const kimi = 'https://api.moonshot.cn/v1/users/me/balance';
+  app.pages.set(kimi, { text: JSON.stringify({ data: { available_balance: 8.75 } }) });
+  await addKey(app, person, fakeKey, { provider: 'kimi' });
+  await app.callback(person, 'home');
+  assert.ok(app.buttons().some(button => button.text.includes('8.75 CNY')));
+
+  const gemini = 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=500';
+  app.pages.set(gemini, { text: JSON.stringify({ models: [
+    { name: 'models/gemini-flash', supportedGenerationMethods: ['generateContent'] },
+    { name: 'models/embedding', supportedGenerationMethods: ['embedContent'] }
+  ] }) });
+  await addKey(app, other, 'sample-gemini-key', { provider: 'gemini' });
+  const { id } = app.row("SELECT id FROM credentials WHERE provider='gemini'");
+  await app.callback(other, `models:${id}`);
+  const selection = app.buttons().find(button => button.text === 'gemini-flash');
+  assert.ok(selection);
+  assert.ok(!app.buttons().some(button => button.text.includes('embedding')));
+  assert.equal(app.calls.find(call => call.path === '/v1beta/models').geminiKey, 'sample-gemini-key');
+  await app.callback(other, selection.callback_data);
+  assert.match(app.lastText(), /模型 gemini-flash[\s\S]*按机器人用量统计/);
+});
 
 test('stores ciphertext with independent nonces and authenticates record purpose and version', async t => {
   const { env } = fixture(t);

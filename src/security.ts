@@ -1,6 +1,7 @@
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const materials = new WeakMap();
+export const secretBindings = Symbol('secret-bindings');
 
 export const utf8 = (value: string) => encoder.encode(value);
 export const id = () => crypto.randomUUID().replaceAll('-', '');
@@ -20,6 +21,7 @@ function to64(value: ArrayBuffer | Uint8Array) {
 }
 
 function keys(env) {
+  env = env[secretBindings] ?? env;
   if (!materials.has(env)) {
     materials.set(env, loadKeys(env).catch(error => {
       materials.delete(env);
@@ -105,7 +107,7 @@ export async function authenticateWebApp(env, data: string, now = Date.now()) {
   }
 }
 
-export async function readJson(request: Request, limit: number) {
+export async function readJson(request: Request | Response, limit: number) {
   if (Number(request.headers.get('Content-Length')) > limit || !request.body) return null;
   const stream = request.body.getReader();
   const requestDecoder = new TextDecoder('utf-8', { fatal: true });

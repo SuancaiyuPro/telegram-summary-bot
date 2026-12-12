@@ -1,8 +1,8 @@
 import { utf8 } from './security.ts';
 import { changed, claimRuntimeTask, one, run } from './storage.ts';
+import { botPolicy } from './policy.ts';
 
 const model = '@cf/zai-org/glm-4.7-flash';
-const dailyLimit = 9000;
 const day = 86400000;
 const maxOutput = 850;
 const readinessKey = 'workers-ai-pool-v1';
@@ -14,10 +14,11 @@ export function estimateWorkersAi(messages) {
 }
 
 export function workersAiEnabled(env) {
-  return env.WORKERS_AI_POOL === '1' && typeof env.AI?.run === 'function';
+  return env.WORKERS_AI_POOL === '1' && typeof env.AI?.run === 'function' && Boolean(botPolicy(env).aiPool);
 }
 
 export async function reserveWorkersAi(env, reservation: number, chat?: string, now = Date.now()) {
+  const dailyLimit = botPolicy(env).aiDaily;
   if (!workersAiEnabled(env) || reservation > dailyLimit) return false;
   const window = Math.floor(now / day) * day;
   const accepted = await run(env, `INSERT INTO workers_ai_usage(day,estimated_neurons)
@@ -45,7 +46,7 @@ export async function workersAiReady(env) {
 }
 
 export async function verifyWorkersAi(env, now: number) {
-  if (!workersAiEnabled(env) || await workersAiReady(env)) return;
+  if (!botPolicy(env).enabled || !workersAiEnabled(env) || await workersAiReady(env)) return;
   if (!await claimRuntimeTask(env, `${readinessKey}-lease`, now, 5 * 60000)) return;
   // Use only synthetic text for the deployment probe.
   const result = await summarizeWithWorkersAi(env, [{ role: 'user', content: 'Reply with just OK.' }], undefined, now);
