@@ -17,17 +17,18 @@ export function workersAiEnabled(env) {
   return env.WORKERS_AI_POOL === '1' && typeof env.AI?.run === 'function';
 }
 
-export async function summarizeWithWorkersAi(env, messages, chat?: string, now = Date.now()) {
-  if (!workersAiEnabled(env)) return null;
-  const reservation = estimateWorkersAi(messages);
-  if (reservation > dailyLimit) return null;
+export async function reserveWorkersAi(env, reservation: number, chat?: string, now = Date.now()) {
+  if (!workersAiEnabled(env) || reservation > dailyLimit) return false;
   const window = Math.floor(now / day) * day;
   const accepted = await run(env, `INSERT INTO workers_ai_usage(day,estimated_neurons)
     SELECT ?,? WHERE ? IS NULL OR EXISTS(SELECT 1 FROM chats WHERE id=? AND present=1 AND blocked=0 AND pool_disabled=0)
     ON CONFLICT(day) DO UPDATE SET estimated_neurons=workers_ai_usage.estimated_neurons+excluded.estimated_neurons
     WHERE workers_ai_usage.estimated_neurons+excluded.estimated_neurons <= ?`, window, reservation, chat ?? null, chat ?? null, dailyLimit);
-  if (!changed(accepted)) return null;
+  return changed(accepted);
+}
 
+export async function summarizeWithWorkersAi(env, messages, chat?: string, now = Date.now()) {
+  if (!await reserveWorkersAi(env, estimateWorkersAi(messages), chat, now)) return null;
   try {
     const result = await env.AI.run(model, { messages, max_completion_tokens: maxOutput, stream: false,
       temperature: 0.2, chat_template_kwargs: { enable_thinking: false } });

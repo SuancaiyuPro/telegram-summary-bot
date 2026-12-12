@@ -32,7 +32,7 @@ for (const [name, value] of Object.entries({ POOL_MAX_MESSAGES_PER_HOUR, POOL_MA
 const config = production ? 'wrangler.toml' : 'wrangler.generated.json';
 if (!production) writeFileSync(config, JSON.stringify({
   name: WORKER_NAME, main: 'src/worker.ts', compatibility_date: '2026-06-01',
-  compatibility_flags: ['fetch_redirect_error'],
+  compatibility_flags: ['fetch_redirect_error', 'global_fetch_strictly_public'],
   keep_vars: true, observability: { enabled: false }, vars,
   triggers: { crons: ['* * * * *'] },
   d1_databases: [{ binding: 'DB', database_name: SUMMARY_D1_NAME, database_id: SUMMARY_D1_ID, migrations_dir: 'migrations' }]

@@ -1,7 +1,7 @@
 name = "telegram-summary-bot"
 main = "src/worker.ts"
 compatibility_date = "2026-06-01"
-compatibility_flags = ["fetch_redirect_error"]
+compatibility_flags = ["fetch_redirect_error", "global_fetch_strictly_public"]
 workers_dev = true
 keep_vars = true
 
