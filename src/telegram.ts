@@ -1,25 +1,31 @@
 export class TelegramError extends Error {
   code: number;
   retryAfter: number;
-  constructor(code: number, retryAfter = 0) {
+  kind: string;
+  constructor(code: number, retryAfter = 0, kind = 'response') {
     super('telegram_request_failed');
     this.code = code;
     this.retryAfter = retryAfter;
+    this.kind = kind;
   }
 }
 
 export async function telegram(env, method: string, data) {
-  let result;
+  const token = env.BOT_TOKEN?.trim();
+  if (!/^\d+:[A-Za-z0-9_-]+$/.test(token ?? '')) throw new TelegramError(0, 0, 'credential-format');
+  let response;
   try {
-    const response = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
+    response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
-      redirect: 'error', signal: AbortSignal.timeout(8500)
+      redirect: 'error', signal: AbortSignal.timeout(15000)
     });
-    result = await response.json();
-  } catch {
-    throw new TelegramError(0);
+  } catch (error) {
+    throw new TelegramError(0, 0, error?.name === 'TimeoutError' || error?.name === 'AbortError' ? 'timeout' : 'network');
   }
-  if (!result.ok) throw new TelegramError(Number(result.error_code) || 0, Number(result.parameters?.retry_after) || 0);
+  const result = await response.json().catch(() => null);
+  if (!response.ok || !result?.ok) {
+    throw new TelegramError(Number(result?.error_code) || response.status, Number(result?.parameters?.retry_after) || 0, result ? 'response' : 'invalid-response');
+  }
   return result.result;
 }
 

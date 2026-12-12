@@ -41,7 +41,9 @@ export async function verifyWebhook(env, now: number) {
     return writeStatus(env, complete ? 'verified' : 'subscription-unconfirmed');
   } catch (error) {
     const code = error instanceof TelegramError ? error.code : 0;
-    return writeStatus(env, `${stage}-${[400, 401, 403, 429].includes(code) ? code : 'unavailable'}`);
+    const suffix = [400, 401, 403, 404, 429, 500, 502, 503, 504, 530].includes(code) ? String(code) :
+      (error instanceof TelegramError ? error.kind : 'unavailable');
+    return writeStatus(env, `${stage}-${suffix}`);
   }
 }
 
@@ -52,6 +54,6 @@ export async function webhookStatus(env) {
     if (previous) return { webhookReady: true };
   }
   if (current?.value === 'verified') return { webhookReady: true };
-  const diagnostic = /^(?:endpoint-mismatch|bot-mismatch|registration-unconfirmed|subscription-unconfirmed|(?:read-existing|check-identity|register|verify-registration)-(?:400|401|403|429|unavailable))$/;
+  const diagnostic = /^(?:endpoint-mismatch|bot-mismatch|registration-unconfirmed|subscription-unconfirmed|(?:read-existing|check-identity|register|verify-registration)-(?:400|401|403|404|429|500|502|503|504|530|timeout|network|credential-format|invalid-response|response|unavailable))$/;
   return current && diagnostic.test(current.value) ? { webhookReady: false, webhookStatus: current.value } : { webhookReady: false };
 }

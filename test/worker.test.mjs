@@ -281,7 +281,7 @@ test('production upgrades subscriptions using legacy secrets and preserves pendi
   const app = fixture(t);
   app.env.DATA_KEY_V1 = JSON.parse(app.env.DATA_KEYS).v1;
   delete app.env.DATA_KEYS;
-  app.env.TG_BOT_TOKEN = app.env.BOT_TOKEN;
+  app.env.TG_BOT_TOKEN = ` ${app.env.BOT_TOKEN}\n`;
   app.env.TG_WEBHOOK_SECRET = app.env.WEBHOOK_SECRET;
   delete app.env.BOT_TOKEN;
   delete app.env.WEBHOOK_SECRET;
