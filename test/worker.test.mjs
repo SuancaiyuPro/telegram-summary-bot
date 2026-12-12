@@ -14,7 +14,7 @@ import { defaultSummaryPrompt } from '../src/prompts.ts';
 import { publicArticleUrl, readArticle } from '../src/articles.ts';
 import { summarySource } from '../src/sources.ts';
 
-const migration = ['0001_initial.sql', '0002_webhook_registration.sql', '0003_workers_ai_pool.sql', '0004_summary_prompts.sql'].map(name => readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8')).join('\n');
+const migration = ['0001_initial.sql', '0002_webhook_registration.sql', '0003_workers_ai_pool.sql', '0004_summary_prompts.sql', '0005_processing_notices.sql'].map(name => readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8')).join('\n');
 const person = { id: 4100000001, first_name: 'Check user', username: 'test_integration_user' };
 const other = { id: 4100000002, first_name: 'Other', username: 'test_other_user' };
 const group = { id: -1004100000003, type: 'supergroup', title: 'Test group identity' };
@@ -60,6 +60,7 @@ function fixture(t) {
   const status = new Map();
   const files = new Map();
   const pages = new Map();
+  const faults = { deleteRateLimits: 0 };
   const webhook = { url: `${env.PUBLIC_ORIGIN}/telegram`, allowed_updates: ['message'], max_connections: 40 };
   const commandLists = new Map();
   let menuButton = { type: 'default' };
@@ -69,7 +70,8 @@ function fixture(t) {
     const parsed = new URL(url);
     const method = parsed.pathname.split('/').at(-1);
     const body = options.body && JSON.parse(options.body);
-    calls.push({ host: parsed.hostname, method, body, authorization: options.headers?.Authorization });
+    const call = { host: parsed.hostname, method, body, authorization: options.headers?.Authorization };
+    calls.push(call);
     if (pages.has(parsed.href)) {
       const { text, headers, status } = pages.get(parsed.href);
       return new Response(text ?? null, { headers, status });
@@ -99,11 +101,16 @@ function fixture(t) {
       return Response.json({ ok: true, result: true });
     }
     if (method === 'getChatMenuButton') return Response.json({ ok: true, result: menuButton });
+    if (method === 'deleteMessage' && faults.deleteRateLimits > 0) {
+      faults.deleteRateLimits--;
+      return Response.json({ ok: false, error_code: 429, parameters: { retry_after: 60 } });
+    }
     if (method === 'setWebhook') {
       Object.assign(webhook, { url: body.url, allowed_updates: body.allowed_updates });
       return Response.json({ ok: true, result: true });
     }
-    return Response.json({ ok: true, result: { message_id: ++outgoing } });
+    call.responseMessageId = ++outgoing;
+    return Response.json({ ok: true, result: { message_id: outgoing } });
   };
 
   async function update(fields, options = {}) {
@@ -130,7 +137,7 @@ function fixture(t) {
     const data = { token, initData: initData(env.BOT_TOKEN, who), key, provider: 'deepseek', label: 'Test summary key', model: '', ...extra };
     return worker.fetch(new Request(`${env.PUBLIC_ORIGIN}/key`, { method: 'POST', headers: { Origin: env.PUBLIC_ORIGIN, 'Content-Type': 'application/json' }, body: JSON.stringify(data) }), env, {});
   }
-  return { database, env, calls, status, webhook, files, pages, update, message, callback, cron, row, lastText, form };
+  return { database, env, calls, status, webhook, files, pages, faults, update, message, callback, cron, row, lastText, form };
 }
 
 function initData(token, user, time = Math.floor(now() / 1000)) {
@@ -457,7 +464,9 @@ test('selected Source links read only the selected article and reject private de
   } });
   assert.equal(app.row('SELECT state FROM inbox ORDER BY id DESC').state, 'deferred');
   assert.equal(app.calls.some(call => call.host === 'telegra.ph'), false);
+  assert.equal(app.calls.some(call => call.body?.text === '正在处理中…'), false);
   await app.cron(now() + 1000);
+  assert.equal(app.calls.some(call => call.body?.text === '正在处理中…'), true);
   const sent = app.calls.filter(call => call.method === 'completions').at(-1).body.messages[1].content;
   assert.ok(sent.includes(visible) && !sent.includes('首段') && !sent.includes('elsewhere'));
   assert.equal(app.row('SELECT sealed FROM inbox ORDER BY id DESC').sealed, null);
@@ -540,4 +549,38 @@ test('group share bans preserve captions without downloading or calling shared m
   assert.ok(!app.calls.some(call => call.body?.file_id === 'private-image'));
   assert.match(app.calls.find(call => call.method === 'completions').body.messages[1].content, /活动安排在明天/);
   assert.match(app.lastText(), /共享内容解析/);
+});
+
+test('processing notice is sent in the same topic before the summary and deleted after it', async t => {
+  const app = fixture(t);
+  await addKey(app, person);
+  await identifyChat(app.env, group, true);
+  const start = app.calls.length;
+  await app.message(person, '/sum', { chat: group, is_topic_message: true, message_thread_id: 77,
+    reply_to_message: { text: '小组周会确定了两个关键里程碑，每项都有清晰负责人和验收时间。' } });
+  const operations = app.calls.slice(start).filter(call => ['sendMessage', 'completions', 'deleteMessage'].includes(call.method));
+  assert.deepEqual(operations.map(call => call.method), ['sendMessage', 'completions', 'sendMessage', 'deleteMessage']);
+  assert.equal(operations[0].body.text, '正在处理中…');
+  assert.equal(operations[0].body.message_thread_id, 77);
+  assert.equal(operations[2].body.message_thread_id, 77);
+  assert.match(operations[2].body.text, /测试摘要/);
+  assert.equal(operations[3].body.message_id, operations[0].responseMessageId);
+  assert.equal(app.row('SELECT count(*) AS count FROM processing_notices').count, 0);
+});
+
+test('failed summaries clean up their notice and retry rate-limited deletion', async t => {
+  const app = fixture(t);
+  app.faults.deleteRateLimits = 1;
+  await app.message(other, '这是一段没有自有或贡献接口的测试内容，需要给用户提供可以操作的失败提示。');
+  const sent = app.calls.filter(call => call.method === 'sendMessage');
+  assert.equal(sent[0].body.text, '正在处理中…');
+  assert.match(sent[1].body.text, /没有可用的贡献 API/);
+  assert.equal(app.calls.at(-1).body.message_id, sent[0].responseMessageId);
+  const queued = app.row('SELECT * FROM processing_notices');
+  assert.ok(queued);
+  const target = await openSeal(app.env, 'processing-notice', queued.id, queued.sealed);
+  assert.deepEqual(target, { chat: String(other.id), message: sent[0].responseMessageId });
+  await app.cron(queued.next_attempt + 1);
+  assert.equal(app.calls.filter(call => call.method === 'deleteMessage').length, 2);
+  assert.equal(app.row('SELECT count(*) AS count FROM processing_notices').count, 0);
 });

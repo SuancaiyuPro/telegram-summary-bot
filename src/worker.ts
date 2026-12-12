@@ -10,6 +10,7 @@ import { verifyWebhook, webhookStatus } from './setup-webhook.ts';
 import { commandsReady, syncBotCommands } from './bot-commands.ts';
 import { verifyWorkersAi, workersAiEnabled, workersAiReady } from './workers-ai.ts';
 import { summarySource } from './sources.ts';
+import { recoverProcessingNotices } from './processing-notices.ts';
 
 const minute = 60000;
 const day = 24 * 60 * minute;
@@ -181,12 +182,14 @@ async function scheduled(env, now: number) {
     verifyWebhook(env, now),
     syncBotCommands(env, now),
     verifyWorkersAi(env, now),
+    recoverProcessingNotices(env, now),
     env.DB.batch([
       stmt(env, 'DELETE FROM forms WHERE expires<=?', now),
       stmt(env, 'DELETE FROM sessions WHERE expires<=?', now),
       stmt(env, 'DELETE FROM changes WHERE expires<=?', now),
       stmt(env, 'DELETE FROM usage_windows WHERE expires<?', now - day),
       stmt(env, 'DELETE FROM workers_ai_usage WHERE day<?', now - 2 * day),
+      stmt(env, 'DELETE FROM processing_notices WHERE expires<=?', now),
       stmt(env, 'DELETE FROM chat_events WHERE at<?', now - 2 * day),
       stmt(env, "UPDATE inbox SET sealed=NULL,state='done' WHERE sealed IS NOT NULL AND created<?", now - 20 * minute),
       stmt(env, 'DELETE FROM inbox WHERE created<?', now - 2 * day)

@@ -10,14 +10,14 @@ export class TelegramError extends Error {
   }
 }
 
-export async function telegram(env, method: string, data) {
+export async function telegram(env, method: string, data, timeout = 15000) {
   const token = env.BOT_TOKEN?.trim();
   if (!/^\d+:[A-Za-z0-9_-]+$/.test(token ?? '')) throw new TelegramError(0, 0, 'credential-format');
   let response;
   try {
     response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
-      redirect: 'error', signal: AbortSignal.timeout(15000)
+      redirect: 'error', signal: AbortSignal.timeout(timeout)
     });
   } catch (error) {
     throw new TelegramError(0, 0, error?.name === 'TimeoutError' || error?.name === 'AbortError' ? 'timeout' : 'network');
@@ -34,8 +34,8 @@ export const button = (text: string, callback_data: string) => ({ text, callback
 export const size = (text: string) => [...text.replace(/\s/gu, '')].length;
 export const clip = (text: string, maximum: number) => Array.from(text).slice(0, maximum).join('');
 
-export async function send(env, chat: string, text: string, options = {}) {
-  return telegram(env, 'sendMessage', { chat_id: chat, text, link_preview_options: { is_disabled: true }, ...options });
+export async function send(env, chat: string, text: string, options = {}, timeout = 15000) {
+  return telegram(env, 'sendMessage', { chat_id: chat, text, link_preview_options: { is_disabled: true }, ...options }, timeout);
 }
 
 export async function adminOf(env, chat: string, user: string) {
