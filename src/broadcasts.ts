@@ -99,6 +99,7 @@ async function report(env, broadcast) {
 }
 
 export async function runBroadcasts(env, now: number) {
+  const policy = botPolicy(env);
   await env.DB.batch([
     stmt(env, "UPDATE deliveries SET state='unknown' WHERE state='sending' AND attempt<?", now - 3 * 60000),
     stmt(env, "UPDATE deliveries SET state='edit_failed' WHERE state='editing' AND attempt<?", now - 3 * 60000),
@@ -107,8 +108,8 @@ export async function runBroadcasts(env, now: number) {
     stmt(env, "UPDATE deliveries SET state='edit_failed' WHERE state='edit_pending' AND broadcast IN (SELECT id FROM broadcasts WHERE created<? AND cancelled=0)", now - period),
     stmt(env, "UPDATE deliveries SET state=CASE WHEN message IS NULL THEN 'cancelled' ELSE 'sent' END,attempt=NULL WHERE state IN ('pending','edit_pending') AND broadcast IN (SELECT id FROM broadcasts WHERE cancelled=1)")
   ]);
-  const pending = await all(env, `SELECT d.* FROM deliveries d JOIN broadcasts b ON b.id=d.broadcast WHERE b.cancelled=0
-    AND d.state IN ('pending','edit_pending') AND (d.attempt IS NULL OR d.attempt<=?) ORDER BY b.created LIMIT 8`, now);
+  const pending = policy.enabled && policy.announcements ? await all(env, `SELECT d.* FROM deliveries d JOIN broadcasts b ON b.id=d.broadcast WHERE b.cancelled=0
+    AND d.state IN ('pending','edit_pending') AND (d.attempt IS NULL OR d.attempt<=?) ORDER BY b.created LIMIT 8`, now) : [];
   await Promise.allSettled(pending.map(row => deliver(env, row, now)));
   const retract = await all(env, `SELECT d.* FROM deliveries d JOIN broadcasts b ON b.id=d.broadcast WHERE b.cancelled=1
     AND d.state IN ('sent','edit_failed') AND d.message IS NOT NULL AND (d.attempt IS NULL OR d.attempt<=?) ORDER BY b.created LIMIT 8`, now);
@@ -118,3 +119,4 @@ export async function runBroadcasts(env, now: number) {
   await Promise.allSettled(reports.map(row => report(env, row)));
   await run(env, 'DELETE FROM broadcasts WHERE created<? AND (reported=1 OR undo_reported=1)', now - 49 * hour);
 }
+import { botPolicy } from './policy.ts';

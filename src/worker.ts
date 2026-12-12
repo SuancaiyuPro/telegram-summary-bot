@@ -11,6 +11,7 @@ import { commandsReady, syncBotCommands } from './bot-commands.ts';
 import { verifyWorkersAi, workersAiEnabled, workersAiReady } from './workers-ai.ts';
 import { summarySource } from './sources.ts';
 import { recoverProcessingNotices } from './processing-notices.ts';
+import { botPolicy, withPolicy } from './policy.ts';
 
 const minute = 60000;
 const day = 24 * 60 * minute;
@@ -37,11 +38,12 @@ async function privateMessage(env, message) {
   const actor = await rememberPerson(env, message.from, true);
   const context = { env, actor, to: String(message.chat.id) };
   const command = commandOf(env, message.text);
+  const { imageMb } = botPolicy(env);
   if (['start', 'menu', 'cancel'].includes(command)) return menu(context, 'home');
   if (isSummary(command) || message.forward_origin) {
-    return manualSummary(env, actor, message, summarySource(message, Boolean(message.forward_origin)));
+    return manualSummary(env, actor, message, summarySource(message, Boolean(message.forward_origin), imageMb));
   }
-  const source = summarySource(message, true);
+  const source = summarySource(message, true, imageMb);
   const summarizeHere = () => manualSummary(env, actor, message, source);
   if (typeof message.text === 'string' && !message.text.startsWith('/')) return handleInput(context, message.text, summarizeHere);
   if (!message.text && (source.attachment || source.text || source.notes.length)) return summarizeHere();
@@ -69,6 +71,8 @@ async function groupMessage(env, message) {
   const reply = replyOptions(message);
   const user = String(message.from.id);
   if (command === 'setup') {
+    const limits = botPolicy(env);
+    if (!limits.enabled || !limits.schedules) return send(env, to, '管理员已暂停群聊定时摘要。', reply);
     const [allowed, robot] = await Promise.all([adminOf(env, to, user), adminOf(env, to, botId(env))]);
     if (!allowed || !robot) return send(env, to, '接入定时总结需要你和机器人都拥有群管理员权限。', reply);
     await identifyChat(env, message.chat, true);
@@ -78,7 +82,7 @@ async function groupMessage(env, message) {
   if (isSummary(command)) {
     if (!status) await identifyChat(env, message.chat);
     const actor = await rememberPerson(env, message.from);
-    return manualSummary(env, actor, message, summarySource(message), group);
+    return manualSummary(env, actor, message, summarySource(message, false, botPolicy(env).imageMb), group);
   }
 }
 
@@ -147,6 +151,7 @@ async function webhook(request: Request, env, context) {
   if (!env.WEBHOOK_SECRET || !presented || !await equalText(presented, env.WEBHOOK_SECRET)) return new Response(null, { status: 403 });
   const update = await readJson(request, 256_000);
   if (!update || !Number.isSafeInteger(update.update_id)) return new Response(null, { status: 400 });
+  env = await withPolicy(env);
   if (env.SYNC_TELEGRAM_WEBHOOK === '1') context.waitUntil(verifyWebhook(env, Date.now()).catch(() => {}));
   const message = update.message ?? update.edited_message;
   const group = groupTypes.has(message?.chat?.type);
@@ -160,7 +165,9 @@ async function webhook(request: Request, env, context) {
     const identifier = update.update_id;
     const privateChat = update.message?.chat?.type === 'private';
     const direct = privateChat && !command && !message.text?.startsWith('/');
-    const source = isSummary(command) ? summarySource(message) : (direct || (privateChat && message.forward_origin)) ? summarySource(message, true) : null;
+    const imageMb = botPolicy(env).imageMb;
+    const source = isSummary(command) ? summarySource(message, false, imageMb)
+      : (direct || (privateChat && message.forward_origin)) ? summarySource(message, true, imageMb) : null;
     let deferred = Boolean(source?.attachment || source?.article?.url);
     if (deferred && direct && !message.forward_origin && typeof message.text === 'string' && message.from?.id) {
       const owner = await tag(env, 'person', message.from.id);
@@ -220,6 +227,6 @@ export default {
     }
   },
   scheduled(controller, bindings, context) {
-    context.waitUntil(scheduled(runtimeEnv(bindings), controller.scheduledTime).catch(() => {}));
+    context.waitUntil(withPolicy(runtimeEnv(bindings)).then(env => scheduled(env, controller.scheduledTime)).catch(() => {}));
   }
 };

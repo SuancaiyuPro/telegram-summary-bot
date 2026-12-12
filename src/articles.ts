@@ -89,7 +89,7 @@ async function extractArticle(bytes: ArrayBuffer, mime: string) {
   return normalizeHtmlText(preferred) || normalizeHtmlText(all);
 }
 
-export async function readArticle(value: string) {
+export async function readArticle(value: string, limit = pageLimit) {
   let url = publicArticleUrl(value);
   const signal = AbortSignal.timeout(12000);
   for (let hop = 0; url && hop < 4; hop++) {
@@ -106,7 +106,7 @@ export async function readArticle(value: string) {
       await response.body?.cancel();
       return '';
     }
-    const bytes = await boundedBody(response, pageLimit, new Error('article_size_limit'));
+    const bytes = await boundedBody(response, limit, new Error('article_size_limit'));
     return type === 'text/plain' ? new TextDecoder().decode(bytes).trim() : extractArticle(bytes, mime);
   }
   return '';

@@ -1,0 +1,81 @@
+import { modelIdPattern } from './api-endpoints.ts';
+import { listCredentialModels, modelMessage, providers, quotaLabel, setCredentialModel, storedCredential } from './models.ts';
+import { id } from './security.ts';
+import { one, setSession, takeSession } from './storage.ts';
+import { redact } from './summaries.ts';
+import { button, clip } from './telegram.ts';
+import { pageNumber, prompt, screen } from './ui.ts';
+
+export const keyFor = ({ env, actor }, key: string) => one(env, 'SELECT * FROM credentials WHERE id=? AND owner=?', key, actor);
+export const keyLabel = info => clip(redact(info.label), 28);
+
+export async function credentialDetails(context, row, notice = '') {
+  const { env } = context;
+  const info = await storedCredential(env, row);
+  const [balance, use] = await Promise.all([quotaLabel(env, row), one(env, 'SELECT * FROM usage_totals WHERE credential=?', row.id)]);
+  const rows = [[button('模型列表', `models:${row.id}`), button('输入模型 ID', `modelinput:${row.id}`)]];
+  if (!row.preferred) rows.push([button('设为默认 API', `default:${row.id}`)]);
+  if (row.provider !== 'custom') rows.push([button('设置贡献', `share:${row.id}`)]);
+  rows.push([button('移除 API Key', `del:${row.id}`)]);
+  const provider = providers[row.provider].label;
+  const relay = row.provider === 'custom' && URL.parse(info.baseUrl)?.hostname;
+  const name = info.label ? ` · ${keyLabel(info)}` : '';
+  return screen(context, `${notice ? `${notice}\n\n` : ''}${provider}${name}\n${relay ? `站点 ${relay}\n` : ''}模型 ${info.model ? redact(info.model) : '待选择'}\n${balance}\n机器人内用量 ${use?.requests ?? 0} 次 / ${use?.tokens ?? 0} Token`, rows, 'keys');
+}
+
+async function listModels(context, row, requestedPage: number) {
+  const { env, actor } = context;
+  const manual = [button('输入模型 ID', `modelinput:${row.id}`)];
+  const back = `key:${row.id}`;
+  let models;
+  try {
+    models = await listCredentialModels(env, row);
+  } catch (error) {
+    return screen(context, `无法读取模型列表。\n${modelMessage(error)}\n也可以输入服务商提供的模型 ID。`, [manual], back);
+  }
+  if (!models.length) return screen(context, '上游未返回可选模型。可以输入服务商提供的模型 ID。', [manual], back);
+  const size = 8;
+  const page = Math.min(requestedPage, Math.floor((models.length - 1) / size));
+  const options = models.slice(page * size, page * size + size);
+  const ticket = id().slice(0, 12);
+  await setSession(env, actor, 'credential-models', { key: row.id, models: options, ticket, version: row.version });
+  const rows = options.map((model, index) => [button(clip(redact(model), 58), `modelpick:${ticket}.${index}`)]);
+  const pages = [];
+  if (page > 0) pages.push(button('上一页', `models:${row.id}.${page - 1}`));
+  if ((page + 1) * size < models.length) pages.push(button('下一页', `models:${row.id}.${page + 1}`));
+  if (pages.length) rows.push(pages);
+  rows.push(manual);
+  return screen(context, '模型列表 · 选择这把 API Key 使用的模型', rows, back);
+}
+
+function modelPrompt(context, row, retry = false) {
+  const text = retry ? '请输入有效的模型 ID，最多 120 个字符。' : '发送服务商给出的模型 ID，例如 gpt-5-mini。请只发模型 ID。';
+  return prompt(context, 'credential-model-input', { key: row.id, version: row.version }, text, `key:${row.id}`);
+}
+
+export async function credentialModelMenu(context, action: string, value: string) {
+  const [key, choice] = value.split('.');
+  if (action === 'modelpick') {
+    const session = await takeSession(context.env, context.actor);
+    const data = session?.data;
+    if (session?.view !== 'credential-models' || data?.ticket !== key || !/^[0-7]$/.test(choice ?? '')) return modelExpired(context);
+    return credentialModelInput(context, session, data.models[Number(choice)]);
+  }
+  const row = await keyFor(context, key);
+  if (!row) return modelExpired(context);
+  return action === 'models' ? listModels(context, row, pageNumber(choice)) : modelPrompt(context, row);
+}
+
+function modelExpired(context) {
+  return screen(context, '模型选择已失效，请重新打开这把 API Key。', [], 'keys');
+}
+
+export async function credentialModelInput(context, session, text: string) {
+  const row = await keyFor(context, session.data.key);
+  if (!row || row.version !== session.data.version) return modelExpired(context);
+  const model = text?.trim();
+  if (!model || !modelIdPattern.test(model) || !await setCredentialModel(context.env, row, model)) {
+    return session.view === 'credential-model-input' ? modelPrompt(context, row, true) : modelExpired(context);
+  }
+  return credentialDetails(context, await keyFor(context, row.id) ?? row, '模型已更新。');
+}

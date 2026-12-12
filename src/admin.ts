@@ -1,8 +1,10 @@
-import { id, openSeal, seal, tag } from './security.ts';
-import { all, changed, identityOf, one, roleOf, run, stmt, telegramId } from './storage.ts';
+import { openSeal, seal, tag } from './security.ts';
+import { all, changed, identityOf, one, roleOf, run, saveAdminChange, stmt, telegramId } from './storage.ts';
 import { button, clip } from './telegram.ts';
 import { cancelBroadcast, createBroadcast, reviseBroadcast } from './broadcasts.ts';
 import { editButtons, pageNumber, paginate, prompt, screen } from './ui.ts';
+import { backToPolicy, compatibleSchedule, isPolicyRoute, policyInput, policyMenu } from './policy-menu.ts';
+import { botPolicy, isPolicyKey } from './policy.ts';
 
 const pageSize = 8;
 const expiry = 47 * 3600000;
@@ -18,22 +20,12 @@ async function labelPerson(env, row) {
   return clip(person.username ? `@${person.username}` : person.name || person.id, 36);
 }
 
-async function saveChange(env, actor: string, kind: string, target: string, old, sql: string, args) {
-  const action = id();
-  const sealed = await seal(env, 'change', action, old);
-  const [result] = await env.DB.batch([
-    stmt(env, sql, ...args),
-    stmt(env, 'INSERT INTO changes(id,actor,kind,target,sealed,expires) SELECT ?,?,?,?,?,? WHERE changes()=1', action, actor, kind, target, sealed, Date.now() + expiry)
-  ]);
-  return changed(result) ? action : null;
-}
-
 async function changeRole(context, person, value: number) {
   const { env, actor } = context;
   if (await roleOf(env, actor) !== 'super' || await roleOf(env, person.id) === 'super') return screen(context, '仅超级管理员可修改普通管理员权限。', [], 'ad');
   if (person.admin === value) return screen(context, '该用户已经处于所选权限状态。', [], 'ar');
-  const action = await saveChange(env, actor, 'role', person.id, { admin: person.admin, version: person.version + 1 },
-    'UPDATE people SET admin=?,version=version+1 WHERE id=? AND version=?', [value, person.id, person.version]);
+  const action = await saveAdminChange(env, actor, 'role', person.id, { admin: person.admin, version: person.version + 1 },
+    stmt(env, 'UPDATE people SET admin=?,version=version+1 WHERE id=? AND version=?', value, person.id, person.version));
   if (!action) return screen(context, '权限已变化，请刷新。', [], 'ar');
   return screen(context, value ? '已添加管理员。' : '已移除管理员权限。', [editButtons(`au:${action}`, `ap:${compactPerson(person.id)}`)], 'ar');
 }
@@ -44,8 +36,8 @@ async function changeGroup(context, group: string, field: string, value: number)
   const row = await one(env, 'SELECT * FROM chats WHERE id=?', group);
   if (!row) return screen(context, '群聊已不存在。', [], 'ag');
   if (row[field] === value) return adminMenu(context, 'ac', group);
-  const action = await saveChange(env, actor, 'group', group, { blocked: row.blocked, pool_disabled: row.pool_disabled, version: row.version + 1 },
-    `UPDATE chats SET ${field}=?,version=version+1 WHERE id=? AND version=?`, [value, group, row.version]);
+  const action = await saveAdminChange(env, actor, 'group', group, { blocked: row.blocked, pool_disabled: row.pool_disabled, version: row.version + 1 },
+    stmt(env, `UPDATE chats SET ${field}=?,version=version+1 WHERE id=? AND version=?`, value, group, row.version));
   if (!action) return screen(context, '群聊状态已变化，请刷新。', [], `ac:${group}`);
   if (field === 'blocked' && value) await run(env, `UPDATE chat_events SET sealed=NULL WHERE chat=? AND EXISTS(SELECT 1 FROM chats WHERE id=? AND blocked=1)`, group, group);
   return screen(context, field === 'blocked' ? (value ? '群聊已拉黑。' : '群聊已解除拉黑。') : (value ? '已禁用群聊贡献 API。' : '已恢复群聊贡献 API。'),
@@ -58,24 +50,31 @@ async function undoChange(context, identifier: string, role: string) {
   if (!action || (action.kind === 'role' && role !== 'super')) return screen(context, '该操作已撤销、过期或无权限。', [], 'ad');
   const old = await openSeal(env, 'change', identifier, action.sealed);
   let command;
+  let back = 'ag';
   if (action.kind === 'role') {
     if (await roleOf(env, action.target) === 'super') return screen(context, '该用户的权限已变化。', [], 'ar');
     command = stmt(env, 'UPDATE people SET admin=?,version=version+1 WHERE id=? AND version=?', old.admin, action.target, old.version);
+    back = 'ar';
+  } else if (action.kind === 'policy' && isPolicyKey(action.target)) {
+    const guard = compatibleSchedule(env, action.target, old.value);
+    command = stmt(env, `UPDATE bot_policy SET value=?,version=version+1 WHERE key=? AND version=? AND ${guard.sql}`, old.value, action.target, old.version, ...guard.args);
+    back = backToPolicy(action.target);
   } else {
     command = stmt(env, 'UPDATE chats SET blocked=?,pool_disabled=?,version=version+1 WHERE id=? AND version=?', old.blocked, old.pool_disabled, action.target, old.version);
   }
   const [result] = await env.DB.batch([command, stmt(env, 'UPDATE changes SET undone=1,sealed=NULL WHERE id=? AND changes()=1', identifier)]);
-  return screen(context, changed(result) ? '已撤销。' : '状态已被其他操作更新，无法撤销。', [], action.kind === 'role' ? 'ar' : 'ag');
+  return screen(context, changed(result) ? '已撤销。' : '当前状态有变化，无法撤销这次操作。', [], back);
 }
 
 const adminRoutes = new Set(['ad', 'ar', 'al', 'as', 'ai', 'ap', 'ava', 'avr', 'ag', 'ac', 'ab0', 'ab1', 'az0', 'az1', 'agp', 'azp', 'au', 'an', 'at', 'bu', 'be']);
-export const isAdminRoute = route => adminRoutes.has(route);
+export const isAdminRoute = route => adminRoutes.has(route) || isPolicyRoute(route);
 
 export async function adminMenu(context, action: string, value: string) {
   const { env, actor } = context;
   const role = await roleOf(env, actor);
   if (role === 'user') return screen(context, '需要机器人管理员权限。', [], 'home');
-  if (action === 'ad') return screen(context, '管理员', [[button('管理员管理', 'ar')], [button('公告发布', 'an')], [button('群聊管理', 'ag')]], 'home');
+  if (action === 'ad') return screen(context, '管理员', [[button('全局开关与限制', 'limits')], [button('管理员管理', 'ar')], [button('公告发布', 'an')], [button('群聊管理', 'ag')]], 'home');
+  if (isPolicyRoute(action)) return policyMenu(context, action, value);
   if (action === 'ar') return screen(context, '管理员管理', [
     ...(role === 'super' ? [[button('搜索用户名', 'as'), button('输入用户 ID', 'ai')]] : []), [button('当前管理员', 'al')]
   ], 'ad');
@@ -122,7 +121,11 @@ export async function adminMenu(context, action: string, value: string) {
   }
   if (action === 'au') return undoChange(context, value, role);
   if (action === 'an') return screen(context, '公告发布 · 选择发送范围', [[button('私聊用户', 'at:people'), button('群聊', 'at:chats')], [button('私聊和群聊', 'at:all')]], 'ad');
-  if (action === 'at' && ['people', 'chats', 'all'].includes(value)) return prompt(context, 'announce', { target: value }, '发送公告文字。提交后开始发送。', 'an');
+  const config = botPolicy(env);
+  if (action === 'at' && ['people', 'chats', 'all'].includes(value)) {
+    if (!config.enabled || !config.announcements) return screen(context, '全局开关已暂停公告发送。', [], 'an');
+    return prompt(context, 'announce', { target: value }, `发送公告文字，最多 ${config.announcementChars} 字符。提交后开始发送。`, 'an');
+  }
   if (action === 'bu') {
     const cancelled = await cancelBroadcast(env, actor, value);
     return screen(context, cancelled ? '正在撤销公告，完成后会报告结果。' : '无法撤销，公告可能已过期或已撤销。', [], 'an');
@@ -136,12 +139,13 @@ export async function adminMenu(context, action: string, value: string) {
   }
 }
 
-export const isAdminInput = flow => ['as', 'ai', 'announce', 'edit-announcement'].includes(flow);
+export const isAdminInput = flow => ['as', 'ai', 'announce', 'edit-announcement', 'limits-number'].includes(flow);
 
 export async function adminInput(context, session, text: string) {
   const { env, actor } = context;
   const role = await roleOf(env, actor);
   if (role === 'user') return screen(context, '需要机器人管理员权限。', [], 'home');
+  if (session.view === 'limits-number') return policyInput(context, session, text);
   if (session.view === 'as' || session.view === 'ai') {
     if (role !== 'super') return screen(context, '仅超级管理员可添加管理员。', [], 'ar');
     if (session.view === 'as') {
@@ -157,7 +161,9 @@ export async function adminInput(context, session, text: string) {
     await run(env, 'INSERT OR IGNORE INTO people(id,identity) VALUES(?,?)', key, await seal(env, 'person', key, { id: value, username: null, name: '' }));
     return changeRole(context, await one(env, 'SELECT * FROM people WHERE id=?', key), 1);
   }
-  if (!text.trim() || text.length > 3800) return prompt(context, session.view, session.data, '请发送 1–3800 字符的公告文字。', 'an');
+  const config = botPolicy(env);
+  if (!config.enabled || !config.announcements) return screen(context, '全局开关已暂停公告发送。', [], 'an');
+  if (!text.trim() || text.length > config.announcementChars) return prompt(context, session.view, session.data, `请发送 1–${config.announcementChars} 字符的公告文字。`, 'an');
   if (session.view === 'announce') {
     const notice = await createBroadcast(env, actor, session.data.target, text.trim());
     return screen(context, '公告已排队发送，完成后会报告送达情况。', [editButtons(`bu:${notice}`, `be:${notice}`)], 'an');

@@ -6,6 +6,15 @@ export const all = async (env, sql: string, ...args) => (await stmt(env, sql, ..
 export const run = (env, sql: string, ...args) => stmt(env, sql, ...args).run();
 export const changed = result => result?.meta?.changes === 1;
 
+export async function saveAdminChange(env, actor: string, kind: string, target: string, old, command) {
+  const action = id();
+  const sealed = await seal(env, 'change', action, old);
+  const [result] = await env.DB.batch([command,
+    stmt(env, 'INSERT INTO changes(id,actor,kind,target,sealed,expires) SELECT ?,?,?,?,?,? WHERE changes()=1', action, actor, kind, target, sealed, Date.now() + 47 * 3600000)
+  ]);
+  return changed(result) ? action : null;
+}
+
 export async function claimRuntimeTask(env, key: string, now: number, interval: number) {
   return one(env, `INSERT INTO runtime_state VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value
     WHERE CAST(runtime_state.value AS INTEGER) <= ? RETURNING name`, key, String(now), now - interval);

@@ -4,6 +4,7 @@ import { adminOf, botId, clip, escape, replyOptions, send, size } from './telegr
 import { modelMessage, summarize } from './models.ts';
 import { readMaterial, type Material } from './sources.ts';
 import { finishProcessingNotice, startProcessingNotice } from './processing-notices.ts';
+import { botPolicy, scheduleInterval } from './policy.ts';
 
 const minute = 60000;
 const hour = 60 * minute;
@@ -54,6 +55,8 @@ const sensitive = /(?:\b(?:sk-(?:proj-|or-v1-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Z
 export const redact = (text: string) => text.replace(sensitive, '[凭据已隐去]');
 
 export async function capture(env, message) {
+  const config = botPolicy(env);
+  if (!config.enabled || (!config.groupSummary && !config.schedules)) return;
   if (message.from?.is_bot || typeof message.date !== 'number') return;
   const text = clip(redact(String(message.text ?? message.caption ?? '')).trim(), 4096);
   if (!text) return;
@@ -65,7 +68,7 @@ export async function capture(env, message) {
   }
   if (status.blocked || !status.present) return;
   const at = message.date * 1000;
-  const schedule = await one(env, 'SELECT collect_from FROM schedules WHERE chat=? AND active=1', chat);
+  const schedule = config.schedules ? await one(env, 'SELECT collect_from FROM schedules WHERE chat=? AND active=1', chat) : null;
   const sealed = schedule && at >= schedule.collect_from ? await seal(env, 'group-message', `${chat}:${message.message_id}`, text) : null;
   await run(env, `INSERT INTO chat_events(chat,message,at,chars,sealed)
     SELECT ?,?,?,?,CASE WHEN EXISTS(SELECT 1 FROM schedules WHERE chat=? AND active=1 AND collect_from<=?) THEN ? ELSE NULL END
@@ -75,25 +78,29 @@ export async function capture(env, message) {
 }
 
 export async function dense(env, chat: string, since: number, until: number, supplied = 0) {
+  const config = botPolicy(env);
+  if (!config.densityProtection) return false;
   const stats = await one(env, 'SELECT count(*) AS messages,coalesce(sum(chars),0) AS chars FROM chat_events WHERE chat=? AND at>=? AND at<?', chat, since, until);
-  const hours = Math.max(1, (until - since) / hour);
-  const messagesPerHour = Number(env.POOL_MAX_MESSAGES_PER_HOUR) || 120;
-  const charsPerHour = Number(env.POOL_MAX_CHARS_PER_HOUR) || 12000;
-  return stats.messages >= hours * messagesPerHour || stats.chars >= hours * charsPerHour || supplied >= charsPerHour;
+  const windows = Math.max(1, (until - since) / (config.densityWindow * minute));
+  return stats.messages >= windows * config.densityMessages || stats.chars >= windows * config.densityChars || supplied >= config.densityChars;
 }
 
-export function renderSingle(text: string) {
-  const limited = clip(redact(text), 500);
+export function renderSingle(text: string, maxOutput = 500, foldAfter = 25) {
+  const limited = clip(redact(text), maxOutput);
   const safe = escape(limited);
-  return size(limited) > 25 ? `<blockquote expandable>${safe}</blockquote>` : safe;
+  return foldAfter > 0 && size(limited) > foldAfter ? `<blockquote expandable>${safe}</blockquote>` : safe;
 }
 
 export async function manualSummary(env, owner: string, message, source: Material | null, chat?: string) {
   const to = String(message.chat.id);
   const reply = replyOptions(message);
+  const config = botPolicy(env);
+  if (!config.enabled) return send(env, to, '管理员已暂停机器人服务。', reply);
+  if (!(chat ? config.groupSummary : config.privateSummary)) return send(env, to, `管理员已暂停${chat ? '群聊' : '私聊'}手动摘要。`, reply);
   if (!source) return send(env, to, '请回复或引用要总结的消息并发送 /sum，也可以在私聊发送原文、公开链接或附件。', reply);
-  if (!source.article && !source.attachment && source.text && ['文字', '引用片段'].includes(source.type) && size(source.text) < 20) {
-    return send(env, to, '内容不足 20 字，无法总结。', reply);
+  const tooShort = `内容不足 ${config.minText} 字，无法总结。`;
+  if (!source.article && !source.attachment && source.text && ['文字', '引用片段'].includes(source.type) && size(source.text) < config.minText) {
+    return send(env, to, tooShort, reply);
   }
   const now = Date.now();
   let notice: Awaited<ReturnType<typeof startProcessingNotice>> = null;
@@ -102,19 +109,20 @@ export async function manualSummary(env, owner: string, message, source: Materia
   try {
     const policy = chat ? await one(env, 'SELECT blocked,present,pool_disabled FROM chats WHERE id=?', chat) : null;
     if (chat && (!policy?.present || policy.blocked)) return;
-    notice = await startProcessingNotice(env, message).catch(() => null);
+    if (config.notice) notice = await startProcessingNotice(env, message).catch(() => null);
     const canReadChat = !chat || await adminOf(env, to, botId(env)).catch(() => false);
-    const groupPoolAllowed = !chat || (canReadChat && !policy.pool_disabled && !await dense(env, chat, now - hour, now + 1000, size(source.text)));
-    const { text, notes } = await readMaterial(env, source, groupPoolAllowed, chat);
+    const from = now - config.densityWindow * minute;
+    const poolAllowed = chat ? config.groupPool && canReadChat && !policy.pool_disabled && !await dense(env, chat, from, now + 1000, size(source.text)) : Boolean(config.privatePool);
+    const { text, notes } = await readMaterial(env, source, poolAllowed && (!chat || Boolean(config.groupMedia)), chat);
     if (!text.trim()) {
       answer = notes.join('\n') || '这条消息没有可读取的内容，请转发完整正文或附件。';
-    } else if (size(text) < 20 && ['文字', '引用片段', '文件'].includes(source.type)) {
-      answer = ['内容不足 20 字，无法总结。', ...notes].join('\n');
+    } else if (size(text) < config.minText && ['文字', '引用片段', '文件'].includes(source.type)) {
+      answer = [tooShort, ...notes].join('\n');
     } else {
-      const allowPool = groupPoolAllowed && (!chat || !await dense(env, chat, now - hour, now + 1000, size(text)));
+      const allowPool = poolAllowed && (!chat || !await dense(env, chat, from, now + 1000, size(text)));
       const output = await summarize(env, { owner, credential: 'auto', allowPool, chat, text: redact(text), kind: 'single' });
       const suffix = notes.length ? `\n\n${notes.map(escape).join('\n')}` : '';
-      answer = `${renderSingle(output)}${suffix}`;
+      answer = `${renderSingle(output, config.maxOutput, config.foldAfter)}${suffix}`;
       options = { ...reply, parse_mode: 'HTML' };
     }
   } catch (error) {
@@ -142,12 +150,13 @@ export async function configure(env, group: string, owner: string, changes) {
   const now = Math.floor(Date.now() / 1000) * 1000;
   const start = previous?.active && current.active ? previous.window_start : now;
   const collect = previous?.active && current.active ? previous.collect_from : now;
-  const due = nextDue(current.mode, current.setting, current.zone, now);
-  const statements = [stmt(env, `INSERT INTO schedules(chat,owner,mode,setting,zone,credential,use_pool,active,collect_from,window_start,next_due)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chat) DO UPDATE SET owner=excluded.owner,mode=excluded.mode,setting=excluded.setting,
+  const interval = current.mode === 'interval' ? scheduleInterval(Number(current.setting), botPolicy(env)) : null;
+  const due = nextDue(current.mode, interval === null ? current.setting : String(interval), current.zone, now);
+  const statements = [stmt(env, `INSERT INTO schedules(chat,owner,mode,setting,zone,credential,use_pool,active,collect_from,window_start,next_due,applied_interval)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chat) DO UPDATE SET owner=excluded.owner,mode=excluded.mode,setting=excluded.setting,
     zone=excluded.zone,credential=excluded.credential,use_pool=excluded.use_pool,active=excluded.active,collect_from=excluded.collect_from,
-    window_start=excluded.window_start,next_due=excluded.next_due,lease=NULL,lease_until=NULL,version=schedules.version+1 WHERE schedules.version=?`, group, owner, current.mode, current.setting,
-    current.zone, current.credential, current.use_pool, current.active, collect, start, due, previous?.version ?? -1)];
+    window_start=excluded.window_start,next_due=excluded.next_due,applied_interval=excluded.applied_interval,lease=NULL,lease_until=NULL,version=schedules.version+1 WHERE schedules.version=?`, group, owner, current.mode, current.setting,
+    current.zone, current.credential, current.use_pool, current.active, collect, start, due, interval, previous?.version ?? -1)];
   if (!current.active) statements.push(stmt(env, 'UPDATE chat_events SET sealed=NULL WHERE chat=? AND sealed IS NOT NULL AND EXISTS(SELECT 1 FROM schedules WHERE chat=? AND active=0)', group, group));
   const [result] = await env.DB.batch(statements);
   if (!changed(result)) throw new Error('schedule_changed');
@@ -155,41 +164,43 @@ export async function configure(env, group: string, owner: string, changes) {
 }
 
 const sections = [['topics', '主要话题'], ['resources', '资源分享'], ['technical', '技术讨论'], ['misc', '零散信息'], ['timeline', '时间线']];
-export function renderGroup(text: string, start: number, end: number, zone: string, truncated: boolean) {
+export function renderGroup(text: string, start: number, end: number, zone: string, truncated: boolean, sectionChars = 300) {
   const formatter = zoneFormatter(zone);
   const title = `群聊总结 · ${escape(formatter.format(start))} — ${escape(formatter.format(end))}`;
   const note = truncated ? '\n本期消息量较大，摘要基于处理上限内的消息。' : '';
   try {
     const json = JSON.parse(text.replace(/^```(?:json)?\s*|\s*```$/gi, ''));
     return [title + note, ...sections.map(([key, label]) => {
-      const value = typeof json[key] === 'string' ? clip(redact(json[key]).trim(), 300) : '';
+      const value = typeof json[key] === 'string' ? clip(redact(json[key]).trim(), sectionChars) : '';
       return `<b>${label}</b>\n<blockquote expandable>${escape(value || '本期暂无')}</blockquote>`;
     })].join('\n\n');
   } catch {
-    return `${title}${note}\n<blockquote expandable>${escape(clip(redact(text), 1600))}</blockquote>`;
+    return `${title}${note}\n<blockquote expandable>${escape(clip(redact(text), Math.min(1600, sectionChars * 5 + 100)))}</blockquote>`;
   }
 }
 
 async function snapshot(env, job) {
-  const rows = await all(env, 'SELECT message,at,sealed FROM chat_events WHERE chat=? AND at>=? AND at<? AND sealed IS NOT NULL ORDER BY at,message LIMIT 401', job.chat, job.window_start, job.next_due);
+  const config = botPolicy(env);
+  const rows = await all(env, 'SELECT message,at,sealed FROM chat_events WHERE chat=? AND at>=? AND at<? AND sealed IS NOT NULL ORDER BY at,message LIMIT ?', job.chat, job.window_start, job.next_due, config.scheduleMessages + 1);
   const formatter = zoneFormatter(job.zone);
   const lines = [];
   let bytes = 0;
-  for (const row of rows.slice(0, 400)) {
+  for (const row of rows.slice(0, config.scheduleMessages)) {
     const text = await openSeal(env, 'group-message', `${job.chat}:${row.message}`, row.sealed);
     const line = `[${formatter.format(row.at)}] ${text}`;
     bytes += utf8(line).byteLength + 1;
-    if (bytes > 75000) break;
+    if (bytes > config.scheduleKb * 1000) break;
     lines.push(line);
   }
   return { text: lines.join('\n'), truncated: lines.length < rows.length };
 }
 
 async function advance(env, job, now: number) {
-  const due = nextDue(job.mode, job.setting, job.zone, Math.max(now, job.next_due));
+  const interval = job.mode === 'interval' ? scheduleInterval(Number(job.setting), botPolicy(env)) : null;
+  const due = nextDue(job.mode, interval === null ? job.setting : String(interval), job.zone, Math.max(now, job.next_due));
   await env.DB.batch([
     stmt(env, `UPDATE chat_events SET sealed=NULL WHERE chat=? AND at<? AND EXISTS(SELECT 1 FROM schedules WHERE chat=? AND lease=? AND active=1)`, job.chat, job.next_due, job.chat, job.lease),
-    stmt(env, 'UPDATE schedules SET window_start=?,next_due=?,lease=NULL,lease_until=NULL WHERE chat=? AND lease=?', job.next_due, due, job.chat, job.lease)
+    stmt(env, 'UPDATE schedules SET window_start=?,next_due=?,applied_interval=?,lease=NULL,lease_until=NULL WHERE chat=? AND lease=?', job.next_due, due, interval, job.chat, job.lease)
   ]);
 }
 
@@ -199,6 +210,7 @@ async function performDue(env, chat: string, now: number) {
     AND EXISTS(SELECT 1 FROM chats WHERE id=? AND blocked=0 AND present=1) RETURNING *`, lease, now + 3 * minute, chat, now, chat);
   if (!job) return;
   let owner;
+  const config = botPolicy(env);
   try {
     owner = await identityOf(env, 'person', job.owner);
     const group = owner && await groupAccess(env, job.chat, owner.id);
@@ -210,10 +222,10 @@ async function performDue(env, chat: string, now: number) {
     }
     const data = await snapshot(env, job);
     if (data.text) {
-      const highDensity = await dense(env, job.chat, job.window_start, job.next_due, size(data.text)) || await dense(env, job.chat, job.next_due - hour, job.next_due);
+      const highDensity = await dense(env, job.chat, job.window_start, job.next_due, size(data.text)) || await dense(env, job.chat, job.next_due - config.densityWindow * minute, job.next_due);
       const output = await summarize(env, { owner: job.owner, credential: job.credential, allowPool: Boolean(job.use_pool) && !highDensity, chat: job.chat, text: data.text, kind: 'group' });
       const current = await one(env, 'SELECT 1 AS allowed FROM schedules JOIN chats ON chats.id=schedules.chat WHERE chat=? AND lease=? AND active=1 AND blocked=0 AND present=1', job.chat, lease);
-      if (current) await send(env, group.id, renderGroup(output, job.window_start, job.next_due, job.zone, data.truncated), { parse_mode: 'HTML' });
+      if (current) await send(env, group.id, renderGroup(output, job.window_start, job.next_due, job.zone, data.truncated, config.sectionChars), { parse_mode: 'HTML' });
     }
   } catch (error) {
     if (owner) await send(env, owner.id, `本期群聊定时总结未发送。${modelMessage(error)}`).catch(() => {});
@@ -223,8 +235,15 @@ async function performDue(env, chat: string, now: number) {
 }
 
 export async function runSchedules(env, now: number) {
+  const config = botPolicy(env);
+  if (!config.enabled || !config.schedules) return;
   const expired = await all(env, 'SELECT * FROM schedules WHERE lease_until<=? AND lease IS NOT NULL LIMIT 12', now);
   await Promise.allSettled(expired.map(job => advance(env, job, now)));
+  await run(env, `WITH effective AS (SELECT chat,min(max(CAST(setting AS INTEGER),?),?) AS minutes FROM schedules
+    WHERE mode='interval' AND active=1 AND lease IS NULL)
+    UPDATE schedules AS jobs SET next_due=CASE WHEN COALESCE(jobs.applied_interval,CAST(jobs.setting AS INTEGER))=effective.minutes THEN jobs.next_due ELSE jobs.window_start+effective.minutes*60000 END,
+    applied_interval=effective.minutes,version=jobs.version+1 FROM effective
+    WHERE jobs.chat=effective.chat AND jobs.applied_interval IS NOT effective.minutes`, config.scheduleMin, config.scheduleMax);
   const due = await all(env, 'SELECT schedules.chat FROM schedules JOIN chats ON chats.id=schedules.chat WHERE active=1 AND next_due<=? AND lease IS NULL AND present=1 AND blocked=0 ORDER BY next_due LIMIT 4', now);
   await Promise.allSettled(due.map(job => performDue(env, job.chat, now)));
 }
