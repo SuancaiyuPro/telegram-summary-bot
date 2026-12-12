@@ -1,7 +1,7 @@
 name = "telegram-summary-bot"
 main = "src/worker.js"
 compatibility_date = "2026-12-01"
-compatibility_flags = ["nodejs_compat"]
+compatibility_flags = ["nodejs_compat", "fetch_redirect_error"]
 workers_dev = true
 preview_urls = false
 keep_vars = true
