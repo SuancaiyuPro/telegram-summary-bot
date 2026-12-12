@@ -49,20 +49,19 @@ async function authorize(event) {
   event.preventDefault();
   if (active) return;
   const input = new FormData(setup);
-  const ownerId = Number(input.get("owner"));
   const apiId = Number(input.get("apiId"));
   const apiHash = String(input.get("apiHash"));
   const phone = String(input.get("phone")).replace(/\s/g, "");
   const useQr = event.submitter?.value === "qr";
-  if (!Number.isSafeInteger(ownerId) || ownerId < 1 || !Number.isSafeInteger(apiId) || apiId < 1 ||
+  if (!Number.isSafeInteger(apiId) || apiId < 1 ||
       !/^[0-9a-f]{32}$/i.test(apiHash) || (!useQr && !/^\+\d{7,15}$/.test(phone))) {
-    status.textContent = "请检查账号 ID、API 凭据和手机号格式。";
+    status.textContent = "请检查 API 凭据和手机号格式。";
     return;
   }
   const controller = new AbortController();
   const signal = controller.signal;
   active = controller;
-  const timer = setTimeout(() => controller.abort(), 180_000);
+  const timer = setTimeout(() => controller.abort(), 300_000);
   setup.reset();
   setup.hidden = true;
   cancel.hidden = false;
@@ -100,14 +99,13 @@ async function authorize(event) {
     }
     authenticated = true;
     qr.hidden = true;
+    session = JSON.stringify({ apiId, session: await client.exportSession() });
     status.textContent = "授权成功，正在测试那篇知乎文章…";
-    const text = instantViewText(await fetchInstantViewPage(client, ARTICLE, AbortSignal.timeout(10_000)));
-    if (!text) {
-      status.textContent = "Telegram 没有返回足够的预览正文。这次会话不会用于机器人。";
-      return;
-    }
-    session = JSON.stringify({ ownerId, apiId, session: await client.exportSession() });
-    status.textContent = `已读取 ${text.length} 个字符。复制密钥，保存为现有 Worker 的 TG_INSTANT_VIEW Secret。`;
+    const page = await fetchInstantViewPage(client, ARTICLE, AbortSignal.timeout(10_000)).catch(() => null);
+    const text = instantViewText(page);
+    status.textContent = text
+      ? `已读取 ${text.length} 个字符。复制密钥，保存为 Worker 的 TG_INSTANT_VIEW Secret。`
+      : "登录成功。这篇文章未返回足够的预览正文，会话仍可复制并保存，用于读取其他链接。";
     copy.hidden = false;
   } catch {
     status.textContent = signal.aborted ? "授权已结束。" : "无法完成授权或读取即时预览。请核对 Telegram 账号和连接。";

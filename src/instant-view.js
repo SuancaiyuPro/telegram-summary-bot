@@ -3,15 +3,15 @@ import { publicArticleUrl } from "./article.js";
 import { createInstantViewClient, fetchInstantViewPage } from "./instant-view-client.js";
 import { instantViewText } from "./instant-view-text.js";
 
-export function instantViewReader(secret, privateUserId) {
-  if (!secret || !Number.isSafeInteger(privateUserId)) return undefined;
+export function instantViewReader(secret) {
+  if (!secret) return undefined;
   let config;
   try {
     config = JSON.parse(secret);
   } catch {
     return undefined;
   }
-  if (config?.ownerId !== privateUserId || !Number.isSafeInteger(config.apiId) || config.apiId <= 0 ||
+  if (!Number.isSafeInteger(config?.apiId) || config.apiId <= 0 ||
       typeof config.session !== "string" || !config.session) return undefined;
 
   return async (value) => {

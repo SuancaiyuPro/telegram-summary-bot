@@ -26,7 +26,7 @@ function storeWorkerSecret(value) {
 async function main() {
   if (process.argv.includes("--help")) {
     console.log("用法：npm run instant-view:authorize -- [公开的 HTTPS 文章链接]");
-    console.log("请先在 @SummaryRobot_bot 私聊执行 /id，确认主账号 ID，然后用 npx wrangler login 登录 Cloudflare。");
+    console.log("请先用 npx wrangler login 登录 Cloudflare。");
     return;
   }
   if (!process.stdin.isTTY) throw new Error("请在本机交互式终端运行。");
@@ -57,11 +57,10 @@ async function main() {
   let authorized = false;
   let stored = false;
   try {
-    const ownerId = Number(await ask("你的主账号 ID（通过机器人私聊 /id 查看）："));
     const apiId = Number(await ask("闲置账号的 Telegram API ID："));
     const apiHash = await ask("闲置账号的 API Hash：", true);
     const phone = await ask("闲置账号手机号（含国家区号）：", true);
-    if (!Number.isSafeInteger(ownerId) || ownerId <= 0 || !Number.isSafeInteger(apiId) || apiId <= 0 ||
+    if (!Number.isSafeInteger(apiId) || apiId <= 0 ||
         !/^[a-f\d]{32}$/i.test(apiHash) || !/^\+\d{7,15}$/.test(phone)) {
       throw new Error("请检查输入格式。");
     }
@@ -75,17 +74,17 @@ async function main() {
       abortSignal: AbortSignal.timeout(180_000),
     });
     authorized = true;
-    const page = await fetchInstantViewPage(client, article.href, AbortSignal.timeout(10_000));
+    const page = await fetchInstantViewPage(client, article.href, AbortSignal.timeout(10_000)).catch(() => null);
     const text = instantViewText(page);
     if (!text) {
-      console.log("Telegram 没有为这篇文章返回足够的预览正文，未启用功能。");
-      return;
+      console.log("Telegram 没有为这篇文章返回足够的预览正文，会话仍可用于其他链接。");
+    } else {
+      console.log(`已读到 ${text.length} 个字符的预览正文。`);
     }
-    console.log(`已读到 ${text.length} 个字符的预览正文。`);
     input.close();
-    await storeWorkerSecret(JSON.stringify({ ownerId, apiId, session: await client.exportSession() }));
+    await storeWorkerSecret(JSON.stringify({ apiId, session: await client.exportSession() }));
     stored = true;
-    console.log("已设置 Worker Secret。请在主账号私聊中转发原文章链接，验证云端摘要。");
+    console.log("已设置 Worker Secret。请向机器人提交公开文章链接，验证云端摘要。");
   } finally {
     input.close();
     if (authorized && !stored) {

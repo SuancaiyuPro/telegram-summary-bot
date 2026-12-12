@@ -44,14 +44,13 @@
 
 ## 即时预览
 
-此功能使用现有 Worker 的一项可选密钥。配置后，只有指定主账号在机器人私聊中提交公开链接、且原网页读取失败时，才会用闲置账号尝试获取 Telegram 即时预览正文。部分缓存和只有标题的预览按读取失败处理。
+在现有 Worker 中配置 `TG_INSTANT_VIEW` 后，机器人读取公开网页失败时会复用闲置账号的登录会话，尝试获取 Telegram 即时预览正文。能访问机器人的用户可以直接使用。部分缓存和只有标题的预览按读取失败处理。
 
-也可以打开 Worker 的 `/instant-view/setup`，在浏览器中授权并测试文章。页面只在尚未配置 `TG_INSTANT_VIEW` 时开放。它通过浏览器直接连接 Telegram，正文测试成功后可将会话复制到 Cloudflare 的 Secret 设置。扫码或验证码登录均可。
+也可以打开 Worker 的 `/instant-view/setup`。页面只在尚未配置 `TG_INSTANT_VIEW` 时开放，通过浏览器直接连接 Telegram，支持扫码或验证码登录。登录后可以复制会话到 Cloudflare 的 Secret 设置。页面还会测试示例文章是否返回了正文。
 
-1. 用主账号向机器人发送 `/id`，记下自己的 Telegram ID。
-2. 在项目目录运行 `npm ci` 和 `npx wrangler login`，登录已部署这台机器人的 Cloudflare 账号。
-3. 运行 `npm run instant-view:authorize -- <文章链接>`，按提示在本地输入主账号 ID 和闲置账号的 API ID、API Hash 与登录验证码。这一步会先测试文章正文。成功后，脚本直接把会话写入现有 Worker 的 `TG_INSTANT_VIEW` Secret。
-4. 用主账号在机器人私聊中重试原链接。读到预览正文时，机器人会在摘要后注明来源。
+1. 在项目目录运行 `npm ci` 和 `npx wrangler login`，登录已部署这台机器人的 Cloudflare 账号。
+2. 运行 `npm run instant-view:authorize -- <文章链接>`，按提示在本地输入闲置账号的 API ID、API Hash 与登录验证码。脚本会测试文章正文，并把成功登录的会话写入现有 Worker 的 `TG_INSTANT_VIEW` Secret。
+3. 向机器人提交公开文章链接。读到预览正文时，机器人会在摘要后注明来源。
 
 登录会话可代表闲置账号操作，请只放在 Cloudflare Secret。停用时可删除 `TG_INSTANT_VIEW`，然后在闲置账号「设置 → 设备」结束这次登录会话。
 

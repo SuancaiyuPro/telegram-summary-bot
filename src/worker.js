@@ -21,7 +21,7 @@ export class SummaryWorkflow extends WorkflowEntrypoint {
       const content = await step.do("read Telegram source", {
         ...noRetry,
         timeout: "2 minutes",
-      }, () => readSource(this.env, job.source, instantViewReader(this.env.TG_INSTANT_VIEW, job.privateUserId)));
+      }, () => readSource(this.env, job.source, instantViewReader(this.env.TG_INSTANT_VIEW)));
       reply = await step.do("summarize content", {
         ...noRetry,
         timeout: "2 minutes",

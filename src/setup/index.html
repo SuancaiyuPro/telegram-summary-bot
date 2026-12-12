@@ -23,10 +23,8 @@
 <body>
   <main>
     <h1>即时预览授权</h1>
-    <p>在这里登录闲置 Telegram 账号，先测试知乎文章能否读取。手机号、验证码和密码只通过加密连接发送给 Telegram。</p>
+    <p>登录一次闲置 Telegram 账号，把会话保存到 Cloudflare。机器人会复用这个会话读取即时预览。手机号、验证码和密码仅发送给 Telegram。</p>
     <form id="setup" autocomplete="off">
-      <label>主账号数字 ID <input name="owner" inputmode="numeric" pattern="[0-9]+" required></label>
-      <small>用主账号向 @SummaryRobot_bot 发送 /id 查看。</small>
       <label>Telegram API ID <input name="apiId" inputmode="numeric" pattern="[0-9]+" required></label>
       <label>Telegram API Hash <input name="apiHash" type="password" pattern="[a-fA-F0-9]{32}" required></label>
       <small>在 <a href="https://my.telegram.org/apps" target="_blank" rel="noopener noreferrer">Telegram 官方应用配置</a>中查看 API ID 和 API Hash。</small>
