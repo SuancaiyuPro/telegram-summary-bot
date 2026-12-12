@@ -34,11 +34,11 @@ API Key 通过私聊打开的 HTTPS Mini App 提交。服务器验证 Telegram `
 | --- | --- |
 | `BOT_TOKEN` | BotFather 分配的 Token，生产 Worker 可继续使用已保存的 `TG_BOT_TOKEN` |
 | `WEBHOOK_SECRET` | 32–256 字符随机 URL 安全文本，生产 Worker 可继续使用已保存的 `TG_WEBHOOK_SECRET` |
-| `DATA_KEYS` | JSON 对象，键是版本号，值是 32 字节随机值的标准 Base64 编码 |
+| `DATA_KEY_V1` | 32 字节独立随机值，标准 Base64 编码。后续版本使用 `DATA_KEY_V2` 等独立 Secret |
 | `LOOKUP_KEY` | 另一把独立的 32 字节随机值，标准 Base64 编码 |
 | `SUPER_ADMIN_ID` | 初始超级管理员 Telegram 数字 ID |
 
-密钥轮换时，先把新版本加入 `DATA_KEYS`，再部署新的 `DATA_KEY_VERSION`。旧版密钥须保留到旧记录迁移或过期完成。`LOOKUP_KEY` 用于稳定索引，轮换它需同时重建索引和引用。审查生产迁移时应确认 D1 数据库、前一版本、环境变量和 Secret 名称。
+密钥轮换时，先新增 `DATA_KEY_V2`，再将 `DATA_KEY_VERSION` 改为 `v2` 并部署。旧版 Secret 须保留到旧记录迁移或过期完成。`LOOKUP_KEY` 用于稳定索引，轮换它需同时重建索引和引用。审查生产迁移时应确认 D1 数据库、前一版本、环境变量和 Secret 名称。
 
 ## GitHub + Cloudflare Workers 自动部署
 

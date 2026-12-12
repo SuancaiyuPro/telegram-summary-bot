@@ -279,6 +279,8 @@ test('local daily scheduling handles timezone and daylight-saving transitions', 
 
 test('production upgrades subscriptions using legacy secrets and preserves pending updates', async t => {
   const app = fixture(t);
+  app.env.DATA_KEY_V1 = JSON.parse(app.env.DATA_KEYS).v1;
+  delete app.env.DATA_KEYS;
   app.env.TG_BOT_TOKEN = app.env.BOT_TOKEN;
   app.env.TG_WEBHOOK_SECRET = app.env.WEBHOOK_SECRET;
   delete app.env.BOT_TOKEN;

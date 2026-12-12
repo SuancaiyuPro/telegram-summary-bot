@@ -30,7 +30,11 @@ function keys(env) {
 }
 
 async function loadKeys(env) {
-  const versions = JSON.parse(env.DATA_KEYS);
+  const versions = env.DATA_KEYS ? JSON.parse(env.DATA_KEYS) : {};
+  for (const [name, value] of Object.entries(env)) {
+    const match = /^DATA_KEY_(V[1-9]\d{0,10})$/.exec(name);
+    if (match) versions[match[1].toLowerCase()] = value;
+  }
   const active = env.DATA_KEY_VERSION;
   const index = from64(env.LOOKUP_KEY);
   if (!/^[a-zA-Z0-9_-]{1,20}$/.test(active) || index.length !== 32 || !Object.hasOwn(versions, active)) {
