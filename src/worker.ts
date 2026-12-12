@@ -14,9 +14,9 @@ const groupTypes = new Set(['group', 'supergroup']);
 const legacyRuntime = new WeakMap();
 
 function runtimeEnv(env) {
-  if (env.BOT_TOKEN && env.WEBHOOK_SECRET) return env;
+  if (env.BOT_TOKEN && env.BOT_TOKEN.trim() === env.BOT_TOKEN && env.WEBHOOK_SECRET) return env;
   if (!legacyRuntime.has(env)) {
-    legacyRuntime.set(env, { ...env, BOT_TOKEN: env.BOT_TOKEN || env.TG_BOT_TOKEN, WEBHOOK_SECRET: env.WEBHOOK_SECRET || env.TG_WEBHOOK_SECRET });
+    legacyRuntime.set(env, { ...env, BOT_TOKEN: (env.BOT_TOKEN || env.TG_BOT_TOKEN)?.trim(), WEBHOOK_SECRET: env.WEBHOOK_SECRET || env.TG_WEBHOOK_SECRET });
   }
   return legacyRuntime.get(env);
 }
