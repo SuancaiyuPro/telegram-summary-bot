@@ -12,6 +12,7 @@ import { verifyWorkersAi, workersAiEnabled, workersAiReady } from './workers-ai.
 import { summarySource } from './sources.ts';
 import { recoverProcessingNotices } from './processing-notices.ts';
 import { botPolicy, withPolicy } from './policy.ts';
+import { hasFeedbackDraft, isFeedbackView, previewFeedback } from './feedback.ts';
 
 const minute = 60000;
 const day = 24 * 60 * minute;
@@ -40,6 +41,10 @@ async function privateMessage(env, message) {
   const command = commandOf(env, message.text);
   const { imageMb } = botPolicy(env);
   if (['start', 'menu', 'cancel'].includes(command)) return menu(context, 'home');
+  if (await hasFeedbackDraft(env, actor)) {
+    if (typeof message.text === 'string' && !message.forward_origin) return previewFeedback(context, message.text);
+    return screen(context, '请直接输入反馈文字。', [], 'home');
+  }
   if (isSummary(command) || message.forward_origin) {
     return manualSummary(env, actor, message, summarySource(message, Boolean(message.forward_origin), imageMb));
   }
@@ -78,7 +83,7 @@ async function groupMessage(env, message) {
     if (!allowed || role !== 'admin') return send(env, to, '接入定时总结需要你和机器人都拥有群管理员权限。', reply);
     await identifyChat(env, message.chat, true);
     await refreshManagers(env, group, to);
-    return send(env, to, '群聊已接入。请在机器人私聊发送 /menu，选择「群聊定时总结」继续设置。', reply);
+    return send(env, to, '群聊已接入。请在机器人私聊发送 /menu，选择「群聊管理」继续设置。', reply);
   }
   if (isSummary(command)) {
     if (!status) await identifyChat(env, message.chat);
@@ -178,9 +183,10 @@ async function webhook(request: Request, env, context) {
     const source = isSummary(command) ? summarySource(message, false, imageMb)
       : (direct || (privateChat && message.forward_origin)) ? summarySource(message, true, imageMb) : null;
     let deferred = Boolean(source?.attachment || source?.article?.url);
-    if (deferred && direct && !message.forward_origin && typeof message.text === 'string' && message.from?.id) {
+    if (deferred && privateChat && message.from?.id) {
       const owner = await tag(env, 'person', message.from.id);
-      if (await one(env, 'SELECT 1 FROM sessions WHERE owner=? AND expires>?', owner, Date.now())) deferred = false;
+      const session = await one(env, 'SELECT view FROM sessions WHERE owner=? AND expires>?', owner, Date.now());
+      if (session && (isFeedbackView(session.view) || (direct && !message.forward_origin && typeof message.text === 'string'))) deferred = false;
     }
     await run(env, 'INSERT OR IGNORE INTO inbox(id,sealed,created,state) VALUES(?,?,?,?)', identifier, await seal(env, 'update', String(identifier), update), Date.now(), deferred ? 'deferred' : 'pending');
     if (!deferred) context.waitUntil(processInbox(env, identifier).catch(() => {}));
@@ -202,6 +208,7 @@ async function scheduled(env, now: number) {
     env.DB.batch([
       stmt(env, 'DELETE FROM forms WHERE expires<=?', now),
       stmt(env, 'DELETE FROM sessions WHERE expires<=?', now),
+      stmt(env, "DELETE FROM runtime_state WHERE name GLOB 'feedback:*' AND CAST(value AS INTEGER)<?", now - day),
       stmt(env, 'DELETE FROM changes WHERE expires<=?', now),
       stmt(env, 'DELETE FROM usage_windows WHERE expires<?', now - day),
       stmt(env, 'DELETE FROM workers_ai_usage WHERE day<?', now - 2 * day),

@@ -60,7 +60,7 @@ function fixture(t) {
   const status = new Map();
   const files = new Map();
   const pages = new Map();
-  const faults = { deleteRateLimits: 0, botMemberError: 0, botListedAsAdmin: false, adminListError: 0, fullGroupRead: false };
+  const faults = { deleteRateLimits: 0, botMemberError: 0, botListedAsAdmin: false, adminListError: 0, fullGroupRead: false, feedbackDeliveryError: 0 };
   const webhook = { url: `${env.PUBLIC_ORIGIN}/telegram`, allowed_updates: ['message'], max_connections: 40 };
   const commandLists = new Map();
   let menuButton = { type: 'default' };
@@ -118,6 +118,9 @@ function fixture(t) {
     if (method === 'setWebhook') {
       Object.assign(webhook, { url: body.url, allowed_updates: body.allowed_updates });
       return Response.json({ ok: true, result: true });
+    }
+    if (method === 'sendMessage' && body.text?.startsWith('Bug 反馈 · ') && faults.feedbackDeliveryError) {
+      return Response.json({ ok: false, error_code: faults.feedbackDeliveryError });
     }
     call.responseMessageId = ++outgoing;
     return Response.json({ ok: true, result: { message_id: outgoing } });
@@ -338,6 +341,67 @@ test('stores ciphertext with independent nonces and authenticates record purpose
   assert.ok((await seal(rotated, 'credential', 'abc', { key: fakeKey })).startsWith('v2.'));
 });
 
+test('users confirm encrypted bug feedback before sending it only to the super administrator', async t => {
+  const app = fixture(t);
+  const sender = await tag(app.env, 'person', other.id);
+  const sent = () => app.calls.filter(call => call.method === 'sendMessage' && call.body.text?.startsWith('Bug 反馈 · '));
+  await app.message(other, '/menu');
+  assert.ok(app.buttons().some(button => button.text === '群聊管理' && button.callback_data === 'groups'));
+  assert.ok(!app.buttons().some(button => button.text === '群聊定时总结'));
+  await app.callback(other, 'feedback');
+  assert.match(app.lastText(), /反馈正文和编号会发送给机器人超级管理员/);
+  await app.message(other, `这是报错和服务商密钥 ${fakeKey}`);
+  assert.match(app.lastText(), /反馈里可能含有凭据/);
+  assert.equal(sent().length, 0);
+  await app.message(other, undefined, { photo: [{ file_id: 'feedback-screenshot' }] });
+  assert.match(app.lastText(), /请直接输入反馈文字/);
+  assert.ok(!app.calls.some(call => call.body?.file_id === 'feedback-screenshot'));
+
+  const firstDraft = '/sum 引用原消息时偶尔无法识别图片 <测试> & 检查。';
+  await app.message(other, firstDraft);
+  const stale = app.buttons().find(button => button.text === '确认发送反馈').callback_data;
+  assert.match(app.lastText(), /发送给超级管理员/);
+  const finalDraft = '📢 补充步骤是发送 /sum 后等待结果。问题每次都可以复现。';
+  await app.message(other, finalDraft);
+  const confirmation = app.buttons().find(button => button.text === '确认发送反馈').callback_data;
+  assert.notEqual(stale, confirmation);
+  const draft = app.row('SELECT * FROM sessions WHERE owner=?', sender);
+  assert.ok(!JSON.stringify(draft).includes(finalDraft));
+  assert.equal((await openSeal(app.env, 'session', sender, draft.sealed)).body, finalDraft);
+
+  await app.callback(person, confirmation);
+  await app.callback(other, stale);
+  assert.equal(sent().length, 0);
+  await app.callback(other, confirmation);
+  assert.equal(sent().length, 1);
+  const delivered = sent()[0].body;
+  const [heading, body] = delivered.text.split('\n\n');
+  assert.equal(body, finalDraft);
+  assert.equal(delivered.chat_id, String(person.id));
+  assert.deepEqual(delivered.entities, [{ type: 'blockquote', offset: heading.length + 2, length: finalDraft.length }]);
+  assert.match(app.lastText(), /反馈已发送给超级管理员/);
+  assert.ok(app.lastText().includes(confirmation.split(':')[1]));
+  assert.equal(app.row('SELECT count(*) AS total FROM sessions WHERE owner=?', sender).total, 0);
+  await app.callback(other, confirmation);
+  await app.callback(other, 'feedback');
+  await app.message(other, '这是同一账号发出的另一条问题反馈。');
+  await app.callback(other, app.buttons().find(button => button.text === '确认发送反馈').callback_data);
+  assert.equal(sent().length, 1);
+  assert.match(app.lastText(), /10 分钟内可提交一条/);
+  assert.equal(app.calls.filter(call => call.method === 'completions').length, 0);
+});
+
+test('an undeliverable bug report returns a send failure instead of confirming success', async t => {
+  const app = fixture(t);
+  await app.callback(other, 'feedback');
+  await app.message(other, '问题复现步骤和截图的文字说明。');
+  const sendFeedback = app.buttons().find(button => button.text === '确认发送反馈').callback_data;
+  app.faults.feedbackDeliveryError = 403;
+  await app.callback(other, sendFeedback);
+  assert.match(app.lastText(), /反馈暂时未能送达/);
+  assert.match(app.lastText(), /反馈编号/);
+});
+
 test('enforces webhook authentication, verifies Mini App data and consumes form once', async t => {
   const app = fixture(t);
   assert.equal((await app.update({ message: { chat: { id: person.id, type: 'private' }, from: person, text: '/start' } }, { invalid: true })).status, 403);
@@ -397,6 +461,7 @@ test('setup and scheduled jobs enforce group authorization, encrypted capture an
   await addKey(app, person);
   await app.message(other, '/start');
   await app.message(person, '/setup@SummaryRobot_bot', { chat: group });
+  assert.match(app.lastText(), /选择「群聊管理」/);
   const chat = await chatTag(app.env, group.id);
   const owner = await tag(app.env, 'person', other.id);
   const contributor = app.row('SELECT * FROM credentials');
@@ -531,6 +596,7 @@ test('publishes and reads back Telegram shortcuts for each intended audience exa
   assert.deepEqual(privateList.body.commands.map(entry => entry.command), ['menu', 'sum', 'start', 'cancel']);
   assert.deepEqual(updates.find(call => call.body.scope.type === 'all_group_chats').body.commands.map(entry => entry.command), ['sum']);
   assert.deepEqual(updates.find(call => call.body.scope.type === 'all_chat_administrators').body.commands.map(entry => entry.command), ['sum', 'setup']);
+  assert.equal(updates.find(call => call.body.scope.type === 'all_chat_administrators').body.commands[1].description, '接入群聊管理（群管理员）');
   assert.equal(app.calls.filter(call => call.method === 'setChatMenuButton').length, 1);
   const result = await worker.fetch(new Request(`${app.env.PUBLIC_ORIGIN}/health`), app.env, {});
   assert.equal((await result.json()).telegramCommandsReady, true);
