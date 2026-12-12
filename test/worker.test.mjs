@@ -60,7 +60,7 @@ function fixture(t) {
   const status = new Map();
   const files = new Map();
   const pages = new Map();
-  const faults = { deleteRateLimits: 0 };
+  const faults = { deleteRateLimits: 0, botMemberError: 0, botListedAsAdmin: false, adminListError: 0 };
   const webhook = { url: `${env.PUBLIC_ORIGIN}/telegram`, allowed_updates: ['message'], max_connections: 40 };
   const commandLists = new Map();
   let menuButton = { type: 'default' };
@@ -83,13 +83,22 @@ function fixture(t) {
         ? '{"topics":"方向","resources":"链接","technical":"架构","misc":"信息","timeline":"上午部署"}'
         : '这是一段超过二十五个字的测试摘要，用于验证机器人能够创建折叠引用。' } }], usage: { total_tokens: 7 } });
     }
-    if (method === 'getChatMember') return Response.json({ ok: true, result: { status: status.get(String(body.user_id)) ?? 'administrator' } });
+    if (method === 'getChatMember') {
+      if (String(body.user_id) === env.BOT_TOKEN.split(':')[0] && faults.botMemberError) {
+        return Response.json({ ok: false, error_code: faults.botMemberError, description: 'private upstream error' });
+      }
+      return Response.json({ ok: true, result: { status: status.get(String(body.user_id)) ?? 'administrator' } });
+    }
     if (method === 'getFile') {
       const entry = files.get(body.file_id);
       return entry ? Response.json({ ok: true, result: { file_path: `stored/${body.file_id}`, file_size: entry.length } }) : Response.json({ ok: false, error_code: 400 });
     }
     if (parsed.pathname.startsWith('/file/') && files.has(method)) return new Response(files.get(method));
-    if (method === 'getChatAdministrators') return Response.json({ ok: true, result: [{ user: person }, { user: other }] });
+    if (method === 'getChatAdministrators') {
+      if (faults.adminListError) return Response.json({ ok: false, error_code: faults.adminListError });
+      const currentBot = { user: { id: Number(env.BOT_TOKEN.split(':')[0]), is_bot: true }, status: 'administrator' };
+      return Response.json({ ok: true, result: [{ user: person }, { user: other }, ...(faults.botListedAsAdmin ? [currentBot] : [])] });
+    }
     if (method === 'getWebhookInfo') return Response.json({ ok: true, result: webhook });
     if (method === 'getMe') return Response.json({ ok: true, result: { username: env.BOT_USERNAME } });
     if (method === 'setMyCommands') {
@@ -706,7 +715,85 @@ test('group share bans preserve captions without downloading or calling shared m
   await app.cron(now() + 1000);
   assert.ok(!app.calls.some(call => call.body?.file_id === 'private-image'));
   assert.match(app.calls.find(call => call.method === 'completions').body.messages[1].content, /活动安排在明天/);
-  assert.match(app.lastText(), /共享内容解析/);
+  assert.match(app.lastText(), /本群的贡献 API 已关闭/);
+});
+
+test('group sharing card uses live Telegram permissions and protects admin actions', async t => {
+  const app = fixture(t);
+  await app.message(person, '/start');
+  await app.message(other, '/start');
+  const groupKey = await identifyChat(app.env, group, true);
+  await app.callback(other, `agh:${groupKey}`);
+  assert.match(app.lastText(), /需要机器人管理员权限/);
+  assert.ok(!app.calls.some(call => call.method === 'getChatMember'));
+
+  await app.callback(person, `ac:${groupKey}`);
+  assert.ok(app.buttons().some(button => button.callback_data === `agh:${groupKey}`));
+  await app.callback(person, `agh:${groupKey}`);
+  assert.match(app.lastText(), /已确认是群管理员[\s\S]*权限检查已通过/);
+  assert.equal(app.calls.find(call => call.method === 'getChatMember').body.chat_id, group.id);
+
+  await app.callback(person, `azp:${groupKey}`);
+  const confirm = app.buttons().find(button => button.text === '确认');
+  await app.callback(person, confirm.callback_data);
+  assert.match(app.lastText(), /已禁用群聊贡献 API/);
+  const undo = app.buttons().find(button => button.text === '撤销');
+  await app.callback(person, `agh:${groupKey}`);
+  assert.match(app.lastText(), /本群的贡献 API 已关闭/);
+  await app.callback(person, undo.callback_data);
+  assert.equal(app.row('SELECT pool_disabled FROM chats WHERE id=?', groupKey).pool_disabled, 0);
+  await app.callback(person, 'limitsset:groupMedia.0');
+  await app.callback(person, `agh:${groupKey}`);
+  assert.match(app.lastText(), /已全局关闭群聊共享内容解析/);
+});
+
+test('group image summaries distinguish missing and unverified permissions and accept verified fallback', async t => {
+  const app = fixture(t);
+  await addKey(app, person);
+  const groupKey = await identifyChat(app.env, group, true);
+  const bot = app.env.BOT_TOKEN.split(':')[0];
+  app.env.WORKERS_AI_POOL = '1';
+  app.env.AI = { async run() { return { response: '图片中显示消息密度限制与超额后的额度重置说明。' }; } };
+  app.files.set('test-image', Uint8Array.of(255, 216, 255, 219));
+  const summarizePhoto = async () => {
+    await app.message(person, '/sum', { chat: group, reply_to_message: { photo: [{ file_id: 'test-image' }] } });
+    await app.cron(now() + 1000);
+  };
+
+  app.status.set(bot, 'member');
+  await summarizePhoto();
+  assert.match(app.lastText(), /机器人缺少本群的管理员身份/);
+  assert.ok(!app.calls.some(call => call.method === 'getChatAdministrators'));
+  assert.ok(!app.calls.some(call => call.body?.file_id === 'test-image'));
+
+  app.faults.botMemberError = 400;
+  app.faults.adminListError = 403;
+  await summarizePhoto();
+  assert.match(app.lastText(), /暂时无法向 Telegram 核实/);
+  assert.doesNotMatch(app.lastText(), /private upstream error/);
+  assert.ok(!app.calls.some(call => call.body?.file_id === 'test-image'));
+
+  const lookups = app.calls.filter(call => call.method === 'getChatAdministrators').length;
+  app.faults.botMemberError = 429;
+  await summarizePhoto();
+  assert.match(app.lastText(), /暂时无法向 Telegram 核实/);
+  assert.equal(app.calls.filter(call => call.method === 'getChatAdministrators').length, lookups);
+
+  app.faults.botMemberError = 400;
+  app.faults.adminListError = 0;
+  app.faults.botListedAsAdmin = true;
+  await summarizePhoto();
+  assert.ok(app.calls.some(call => call.body?.file_id === 'test-image'));
+  assert.match(app.lastText(), /测试摘要/);
+  assert.ok(app.calls.some(call => call.method === 'getChatAdministrators' && call.body.chat_id === group.id));
+
+  app.database.prepare("INSERT INTO bot_policy(key,value) VALUES('densityMessages',1)").run();
+  app.database.prepare('INSERT INTO chat_events(chat,message,at,chars) VALUES(?,?,?,?), (?,?,?,?)').run(
+    groupKey, 91, now() - 2000, 23, groupKey, 92, now() - 1000, 16);
+  const fileReads = app.calls.filter(call => call.body?.file_id === 'test-image').length;
+  await summarizePhoto();
+  assert.match(app.lastText(), /触发高密度保护/);
+  assert.equal(app.calls.filter(call => call.body?.file_id === 'test-image').length, fileReads);
 });
 
 test('processing notice is sent in the same topic before the summary and deleted after it', async t => {
