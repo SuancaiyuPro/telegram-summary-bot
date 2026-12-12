@@ -7,6 +7,8 @@ import { handleInput, menu } from './menu.ts';
 import { screen } from './ui.ts';
 import { runBroadcasts } from './broadcasts.ts';
 import { verifyWebhook, webhookStatus } from './setup-webhook.ts';
+import { commandsReady, syncBotCommands } from './bot-commands.ts';
+import { verifyWorkersAi, workersAiEnabled, workersAiReady } from './workers-ai.ts';
 
 const minute = 60000;
 const day = 24 * 60 * minute;
@@ -162,11 +164,14 @@ async function scheduled(env, now: number) {
   await Promise.allSettled([
     ...pending.map(row => processInbox(env, row.id)), runSchedules(env, now), runBroadcasts(env, now),
     verifyWebhook(env, now),
+    syncBotCommands(env, now),
+    verifyWorkersAi(env, now),
     env.DB.batch([
       stmt(env, 'DELETE FROM forms WHERE expires<=?', now),
       stmt(env, 'DELETE FROM sessions WHERE expires<=?', now),
       stmt(env, 'DELETE FROM changes WHERE expires<=?', now),
       stmt(env, 'DELETE FROM usage_windows WHERE expires<?', now - day),
+      stmt(env, 'DELETE FROM workers_ai_usage WHERE day<?', now - 2 * day),
       stmt(env, 'DELETE FROM chat_events WHERE at<?', now - 2 * day),
       stmt(env, "UPDATE inbox SET sealed=NULL,state='done' WHERE sealed IS NOT NULL AND created<?", now - 20 * minute),
       stmt(env, 'DELETE FROM inbox WHERE created<?', now - 2 * day)
@@ -182,8 +187,12 @@ export default {
       if (path === '/health' && request.method === 'GET') {
         if (!env.DB || !env.BOT_TOKEN || !env.WEBHOOK_SECRET || !/^[1-9]\d{0,15}$/.test(env.SUPER_ADMIN_ID ?? '') || !env.PUBLIC_ORIGIN) return new Response('unavailable', { status: 503 });
         await Promise.all([one(env, 'SELECT id FROM people LIMIT 1'), tag(env, 'health', 'ready')]);
-        const webhook = env.SYNC_TELEGRAM_WEBHOOK === '1' ? await webhookStatus(env) : {};
-        return Response.json({ ok: true, ...webhook }, { headers: { 'Cache-Control': 'no-store' } });
+        const [webhook, telegramCommandsReady, freePoolReady] = await Promise.all([
+          env.SYNC_TELEGRAM_WEBHOOK === '1' ? webhookStatus(env) : {},
+          env.SYNC_BOT_COMMANDS === '1' ? commandsReady(env) : undefined,
+          workersAiEnabled(env) ? workersAiReady(env) : undefined
+        ]);
+        return Response.json({ ok: true, ...webhook, telegramCommandsReady, workersAiReady: freePoolReady }, { headers: { 'Cache-Control': 'no-store' } });
       }
       if (path === '/telegram') return await webhook(request, env, context);
       if (['/key', '/key.js', '/key.css'].includes(path)) return await intake(request, env, path);

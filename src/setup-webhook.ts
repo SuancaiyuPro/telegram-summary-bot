@@ -1,5 +1,5 @@
 import { tag } from './security.ts';
-import { one, run } from './storage.ts';
+import { claimRuntimeTask, one, run } from './storage.ts';
 import { telegram, TelegramError } from './telegram.ts';
 
 export const updates = ['message', 'edited_message', 'callback_query', 'my_chat_member', 'chat_member'];
@@ -17,12 +17,8 @@ export async function verifyWebhook(env, now: number) {
   if (!/^[1-9]\d{0,15}$/.test(env.SUPER_ADMIN_ID ?? '')) return;
   await tag(env, 'health', 'ready');
   const target = `${origin.origin}/telegram`;
-  const claim = String(now);
   if ((await webhookStatus(env)).webhookReady) return;
-  const lease = await one(env, `INSERT INTO runtime_state VALUES(?,?)
-    ON CONFLICT(name) DO UPDATE SET value=excluded.value
-    WHERE CAST(runtime_state.value AS INTEGER) <= ? RETURNING name`, leaseKey, claim, now - 2 * 60000);
-  if (!lease) return;
+  if (!await claimRuntimeTask(env, leaseKey, now, 2 * 60000)) return;
 
   let stage = 'read-existing';
   try {

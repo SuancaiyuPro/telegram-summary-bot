@@ -6,6 +6,7 @@ import { adminInput, adminMenu, isAdminInput, isAdminRoute } from './admin.ts';
 import { configure, defaultZone, groupAccess, redact, zoneFormatter } from './summaries.ts';
 import { button, clip, send } from './telegram.ts';
 import { pageNumber, paginate, prompt, screen } from './ui.ts';
+import { workersAiEnabled } from './workers-ai.ts';
 
 const keyFor = ({ env, actor }, credential: string) => one(env, 'SELECT * FROM credentials WHERE id=? AND owner=?', credential, actor);
 const pageSize = 6;
@@ -31,8 +32,8 @@ async function credentialList(context, route: string, value: string) {
     return [button(title, `${isPool ? 'share' : 'key'}:${row.id}`)];
   }));
   rows.push([button('添加 API Key', 'add')]);
-  if (isPool) rows.push([button('贡献墙', 'wall')]);
-  return screen(context, isPool ? '贡献 API Key\n选择自己的 Key 设置共享额度，可随时暂停。' : '我的 API 余额\n点击凭据查看供应商余额和机器人内的用量。', paginate(rows, page, route, list.length > pageSize), 'home');
+  if (isPool) rows.unshift([button('共享贡献 API', 'shared'), button('贡献墙', 'wall')]);
+  return screen(context, isPool ? '贡献 API Key\n在本页管理自己的贡献，或查看所有共享来源。' : '我的 API 余额\n点击凭据查看供应商余额和机器人内的用量。', paginate(rows, page, route, list.length > pageSize), 'home');
 }
 
 async function credentialDetails(context, row) {
@@ -58,6 +59,14 @@ async function wall(context, value: string) {
   const list = await all(context.env, 'SELECT DISTINCT lower(github) AS github FROM credentials WHERE sharing=1 AND github IS NOT NULL ORDER BY github LIMIT ? OFFSET ?', pageSize + 1, page * pageSize);
   const rows = list.slice(0, pageSize).map(row => [{ text: `@${row.github}`, url: `https://github.com/${row.github}` }]);
   return screen(context, list.length ? '贡献墙' : '贡献墙暂无公开署名。', paginate(rows, page, 'wall', list.length > pageSize), 'pool');
+}
+
+async function sharedPool(context) {
+  const list = await all(context.env, 'SELECT provider,count(*) AS total FROM credentials WHERE sharing=1 GROUP BY provider ORDER BY provider');
+  const sources = list.filter(row => Object.hasOwn(providers, row.provider)).map(row => `${providers[row.provider].label} · ${row.total} 把已开启共享`);
+  if (workersAiEnabled(context.env)) sources.unshift('Workers AI · 内置免费份额');
+  const summary = sources.length ? sources.join('\n') : '暂无已启用的共享来源。';
+  return screen(context, `共享贡献 API\n\n${summary}\n\n没有自有 Key 时，机器人会按群聊权限和剩余额度自动选用。`, [], 'pool');
 }
 
 async function groups(context, value: string) {
@@ -141,6 +150,7 @@ export async function menu(context, data: string) {
   if (action === 'home') return home(context);
   if (action === 'keys' || action === 'pool') return credentialList(context, action, value);
   if (action === 'wall') return wall(context, value);
+  if (action === 'shared') return sharedPool(context);
   if (action === 'add') return screen(context, '添加 API Key\n请通过安全录入表单提交。', [[await formButton(env, actor)]], 'keys');
   if (action === 'groups') return groups(context, value);
   if (isAdminRoute(action)) return adminMenu(context, action, value);

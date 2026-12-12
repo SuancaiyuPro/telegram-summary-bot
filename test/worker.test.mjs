@@ -6,11 +6,12 @@ import { test } from 'node:test';
 import worker from '../src/worker.ts';
 import { id, openSeal, seal, tag } from '../src/security.ts';
 import { chatTag, identifyChat, rememberPerson } from '../src/storage.ts';
-import { budgetWindow, reserve } from '../src/models.ts';
+import { budgetWindow, reserve, summarize } from '../src/models.ts';
+import { estimateWorkersAi, summarizeWithWorkersAi } from '../src/workers-ai.ts';
 import { configure, dense, nextDue, renderSingle } from '../src/summaries.ts';
 import { cancelBroadcast, createBroadcast, reviseBroadcast, runBroadcasts } from '../src/broadcasts.ts';
 
-const migration = ['0001_initial.sql', '0002_webhook_registration.sql'].map(name => readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8')).join('\n');
+const migration = ['0001_initial.sql', '0002_webhook_registration.sql', '0003_workers_ai_pool.sql'].map(name => readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8')).join('\n');
 const person = { id: 4100000001, first_name: 'Check user', username: 'test_integration_user' };
 const other = { id: 4100000002, first_name: 'Other', username: 'test_other_user' };
 const group = { id: -1004100000003, type: 'supergroup', title: 'Test group identity' };
@@ -55,6 +56,8 @@ function fixture(t) {
   const calls = [];
   const status = new Map();
   const webhook = { url: `${env.PUBLIC_ORIGIN}/telegram`, allowed_updates: ['message'], max_connections: 40 };
+  const commandLists = new Map();
+  let menuButton = { type: 'default' };
   const original = globalThis.fetch;
   t.after(() => { globalThis.fetch = original; });
   globalThis.fetch = async (url, options) => {
@@ -72,6 +75,16 @@ function fixture(t) {
     if (method === 'getChatAdministrators') return Response.json({ ok: true, result: [{ user: person }, { user: other }] });
     if (method === 'getWebhookInfo') return Response.json({ ok: true, result: webhook });
     if (method === 'getMe') return Response.json({ ok: true, result: { username: env.BOT_USERNAME } });
+    if (method === 'setMyCommands') {
+      commandLists.set(`${body.scope.type}:${body.language_code ?? ''}`, body.commands);
+      return Response.json({ ok: true, result: true });
+    }
+    if (method === 'getMyCommands') return Response.json({ ok: true, result: commandLists.get(`${body.scope.type}:${body.language_code ?? ''}`) ?? [] });
+    if (method === 'setChatMenuButton') {
+      menuButton = body.menu_button;
+      return Response.json({ ok: true, result: true });
+    }
+    if (method === 'getChatMenuButton') return Response.json({ ok: true, result: menuButton });
     if (method === 'setWebhook') {
       Object.assign(webhook, { url: body.url, allowed_updates: body.allowed_updates });
       return Response.json({ ok: true, result: true });
@@ -303,4 +316,84 @@ test('production upgrades subscriptions using legacy secrets and preserves pendi
   assert.equal(changes[0].body.max_connections, 40);
   assert.ok(changes[0].body.allowed_updates.includes('callback_query'));
   assert.deepEqual(await (await health()).json(), { ok: true, webhookReady: true });
+});
+
+test('publishes and reads back Telegram shortcuts for each intended audience exactly once', async t => {
+  const app = fixture(t);
+  app.env.SYNC_BOT_COMMANDS = '1';
+  const time = now();
+  await app.cron(time);
+  await app.cron(time + 180000);
+  const updates = app.calls.filter(call => call.method === 'setMyCommands');
+  assert.equal(updates.length, 8);
+  const privateList = updates.find(call => call.body.scope.type === 'all_private_chats' && call.body.language_code === 'zh');
+  assert.deepEqual(privateList.body.commands.map(entry => entry.command), ['menu', 'sum', 'start', 'cancel']);
+  assert.deepEqual(updates.find(call => call.body.scope.type === 'all_group_chats').body.commands.map(entry => entry.command), ['sum']);
+  assert.deepEqual(updates.find(call => call.body.scope.type === 'all_chat_administrators').body.commands.map(entry => entry.command), ['sum', 'setup']);
+  assert.equal(app.calls.filter(call => call.method === 'setChatMenuButton').length, 1);
+  const result = await worker.fetch(new Request(`${app.env.PUBLIC_ORIGIN}/health`), app.env, {});
+  assert.equal((await result.json()).telegramCommandsReady, true);
+});
+
+test('routes eligible summaries through free Workers AI and preserves the personal and group rules', async t => {
+  const app = fixture(t);
+  const owner = await rememberPerson(app.env, other, true);
+  const groupKey = await identifyChat(app.env, group, true);
+  const calls = [];
+  app.env.WORKERS_AI_POOL = '1';
+  app.env.AI = { async run(model, payload) {
+    calls.push({ model, payload });
+    return { choices: [{ message: { content: '共享模型摘要' } }] };
+  } };
+  const options = { owner, credential: 'auto', chat: groupKey, allowPool: true, text: '仅供测试的总结内容', kind: 'single' };
+  assert.equal(await summarize(app.env, options), '共享模型摘要');
+  assert.equal(calls[0].model, '@cf/zai-org/glm-4.7-flash');
+  assert.ok(app.row('SELECT estimated_neurons FROM workers_ai_usage').estimated_neurons > 0);
+  await assert.rejects(summarize(app.env, { ...options, allowPool: false }), { code: 'own_key' });
+  app.database.prepare('UPDATE chats SET pool_disabled=1 WHERE id=?').run(groupKey);
+  await assert.rejects(summarize(app.env, options), { code: 'own_key' });
+  app.database.prepare('UPDATE chats SET pool_disabled=0 WHERE id=?').run(groupKey);
+  await addKey(app, other);
+  await summarize(app.env, options);
+  assert.equal(calls.length, 1);
+  assert.equal(app.calls.filter(call => call.method === 'completions').length, 1);
+});
+
+test('reserves the free AI quota atomically, falls back to contributors and resets on UTC midnight', async t => {
+  const app = fixture(t);
+  await addKey(app, person);
+  app.database.prepare('UPDATE credentials SET sharing=1').run();
+  const owner = await rememberPerson(app.env, other, true);
+  const calls = [];
+  app.env.WORKERS_AI_POOL = '1';
+  app.env.AI = { async run(_model, payload) { calls.push(payload); return { response: 'OK' }; } };
+  const messages = [{ role: 'user', content: '额度测试' }];
+  const time = now();
+  const day = Math.floor(time / 86400000) * 86400000;
+  const perRequest = estimateWorkersAi(messages);
+  app.database.prepare('INSERT INTO workers_ai_usage VALUES(?,?)').run(day, 9000 - perRequest);
+  assert.equal((await Promise.all([summarizeWithWorkersAi(app.env, messages, undefined, time), summarizeWithWorkersAi(app.env, messages, undefined, time)])).filter(Boolean).length, 1);
+  await summarize(app.env, { owner, credential: 'auto', allowPool: true, text: '额度用尽时切换到用户贡献', kind: 'single' });
+  assert.equal(calls.length, 1);
+  assert.equal(app.calls.filter(call => call.method === 'completions').length, 1);
+  assert.equal(await summarizeWithWorkersAi(app.env, messages, undefined, day + 86400000), 'OK');
+  await app.cron(day + 86400000);
+  const result = await worker.fetch(new Request(`${app.env.PUBLIC_ORIGIN}/health`), app.env, {});
+  assert.equal((await result.json()).workersAiReady, true);
+});
+
+test('another account can see enabled shared providers without receiving a key or private label', async t => {
+  const app = fixture(t);
+  await addKey(app, person);
+  const row = app.row('SELECT id FROM credentials');
+  await app.callback(person, `startshare:${row.id}`);
+  await app.message(other, '/start');
+  await app.callback(other, 'pool');
+  assert.ok(app.calls.at(-1).body.reply_markup.inline_keyboard.flat().some(entry => entry.callback_data === 'shared'));
+  await app.callback(other, 'shared');
+  assert.match(app.lastText(), /DeepSeek · 1 把已开启共享/);
+  assert.ok(!app.lastText().includes(fakeKey) && !app.lastText().includes('Test summary key'));
+  await app.callback(person, `stop:${row.id}`);
+  await app.callback(other, 'shared');
+  assert.match(app.lastText(), /暂无已启用/);
 });

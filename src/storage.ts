@@ -6,6 +6,11 @@ export const all = async (env, sql: string, ...args) => (await stmt(env, sql, ..
 export const run = (env, sql: string, ...args) => stmt(env, sql, ...args).run();
 export const changed = result => result?.meta?.changes === 1;
 
+export async function claimRuntimeTask(env, key: string, now: number, interval: number) {
+  return one(env, `INSERT INTO runtime_state VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value
+    WHERE CAST(runtime_state.value AS INTEGER) <= ? RETURNING name`, key, String(now), now - interval);
+}
+
 export function telegramId(value) {
   const text = String(value ?? '');
   if (!/^-?[1-9]\d{0,15}$/.test(text) || !Number.isSafeInteger(Number(text))) return null;
