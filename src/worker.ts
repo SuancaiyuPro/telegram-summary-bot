@@ -1,6 +1,6 @@
 import { equalText, openSeal, readJson, seal, tag } from './security.ts';
 import { all, chatTag, identifyChat, one, rememberPerson, run, stmt } from './storage.ts';
-import { adminOf, botId, replyOptions, send, telegram } from './telegram.ts';
+import { adminOf, botAdminStatus, replyOptions, send, telegram } from './telegram.ts';
 import { capture, manualSummary, runSchedules } from './summaries.ts';
 import { intake } from './intake.ts';
 import { handleInput, menu } from './menu.ts';
@@ -73,8 +73,9 @@ async function groupMessage(env, message) {
   if (command === 'setup') {
     const limits = botPolicy(env);
     if (!limits.enabled || !limits.schedules) return send(env, to, '管理员已暂停群聊定时摘要。', reply);
-    const [allowed, robot] = await Promise.all([adminOf(env, to, user), adminOf(env, to, botId(env))]);
-    if (!allowed || !robot) return send(env, to, '接入定时总结需要你和机器人都拥有群管理员权限。', reply);
+    const [allowed, role] = await Promise.all([adminOf(env, to, user), botAdminStatus(env, to)]);
+    if (role === 'unverified') return send(env, to, '暂时无法向 Telegram 核实机器人管理员身份，请稍后重试 /setup。', reply);
+    if (!allowed || role !== 'admin') return send(env, to, '接入定时总结需要你和机器人都拥有群管理员权限。', reply);
     await identifyChat(env, message.chat, true);
     await refreshManagers(env, group, to);
     return send(env, to, '群聊已接入。请在机器人私聊发送 /menu，选择「群聊定时总结」继续设置。', reply);

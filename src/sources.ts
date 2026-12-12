@@ -146,10 +146,10 @@ function base64(bytes: ArrayBuffer) {
   return chunks.join('');
 }
 
-async function attachmentText(env, attachment: Attachment, allowAi: boolean, chat?: string) {
+async function attachmentText(env, attachment: Attachment, sharedMediaBlock: string | null, chat?: string) {
   const policy = botPolicy(env);
   if (!policy[fileSwitchKeys[attachment.kind]]) throw new SourceError('管理员已暂停这个类型的附件解析。');
-  if (attachment.kind !== 'text' && !allowAi) throw new SourceError('本次不允许使用共享内容解析，可总结消息附言。');
+  if (attachment.kind !== 'text' && sharedMediaBlock) throw new SourceError(`共享内容解析已跳过。${sharedMediaBlock}如有附言，仍可总结附言。`);
   if (attachment.kind === 'audio' && (!Number.isFinite(attachment.duration) || attachment.duration < 0 || attachment.duration > policy.audioMinutes * 60)) {
     throw new SourceError(`语音或音频须有可用时长，最长支持 ${policy.audioMinutes} 分钟。`);
   }
@@ -175,7 +175,7 @@ async function attachmentText(env, attachment: Attachment, allowAi: boolean, cha
   return result?.choices?.[0]?.message?.content ?? result?.response;
 }
 
-export async function readMaterial(env, source: Material, allowAi: boolean, chat?: string) {
+export async function readMaterial(env, source: Material, sharedMediaBlock: string | null, chat?: string) {
   const policy = botPolicy(env);
   const notes = [...source.notes];
   const parts = [];
@@ -188,7 +188,7 @@ export async function readMaterial(env, source: Material, allowAi: boolean, chat
   }
   if (source.attachment) {
     try {
-      const extracted = await attachmentText(env, source.attachment, allowAi, chat);
+      const extracted = await attachmentText(env, source.attachment, sharedMediaBlock, chat);
       if (typeof extracted === 'string' && extracted.trim()) parts.push(extracted.trim());
       else notes.push('附件中未提取到可读内容。');
     } catch (error) {

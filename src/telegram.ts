@@ -52,6 +52,26 @@ export function botId(env) {
   return env.BOT_TOKEN.split(':')[0];
 }
 
+export async function botAdminStatus(env, chat: string): Promise<'admin' | 'member' | 'unverified'> {
+  const chatId = Number(chat);
+  const userId = Number(botId(env));
+  if (!Number.isSafeInteger(chatId) || chatId >= 0 || !Number.isSafeInteger(userId) || userId <= 0) return 'unverified';
+  try {
+    const member = await telegram(env, 'getChatMember', { chat_id: chatId, user_id: userId }, 4500);
+    if (member?.status === 'creator' || member?.status === 'administrator') return 'admin';
+    if (['member', 'restricted', 'left', 'kicked'].includes(member?.status)) return 'member';
+  } catch (error) {
+    if (!(error instanceof TelegramError) || ![400, 403].includes(error.code)) return 'unverified';
+  }
+  try {
+    const admins = await telegram(env, 'getChatAdministrators', { chat_id: chatId }, 4500);
+    if (!Array.isArray(admins)) return 'unverified';
+    return admins.some(admin => admin?.user?.id === userId && ['creator', 'administrator'].includes(admin.status)) ? 'admin' : 'member';
+  } catch {
+    return 'unverified';
+  }
+}
+
 export function replyOptions(message) {
   return {
     reply_parameters: { message_id: message.message_id, allow_sending_without_reply: true },

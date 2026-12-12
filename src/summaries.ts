@@ -1,6 +1,6 @@
 import { openSeal, seal, utf8, id } from './security.ts';
 import { all, changed, chatTag, identifyChat, identityOf, one, run, stmt } from './storage.ts';
-import { adminOf, botId, clip, escape, replyOptions, send, size } from './telegram.ts';
+import { adminOf, botAdminStatus, clip, escape, replyOptions, send, size } from './telegram.ts';
 import { modelMessage, summarize } from './models.ts';
 import { readMaterial, type Material } from './sources.ts';
 import { finishProcessingNotice, startProcessingNotice } from './processing-notices.ts';
@@ -85,6 +85,30 @@ export async function dense(env, chat: string, since: number, until: number, sup
   return stats.messages >= windows * config.densityMessages || stats.chars >= windows * config.densityChars || supplied >= config.densityChars;
 }
 
+const densityBlock = '本群已触发高密度保护，本次只允许自有 API 总结。';
+
+export async function groupSharingStatus(env, chat: string, to: string, group, supplied = 0, now = Date.now()) {
+  const config = botPolicy(env);
+  const active = group.present && !group.blocked;
+  const [role, highDensity] = active ? await Promise.all([
+    botAdminStatus(env, to),
+    dense(env, chat, now - config.densityWindow * minute, now + 1000, supplied)
+  ]) : [null, false] as const;
+
+  let poolBlock = null;
+  if (group.blocked) poolBlock = '该群已被机器人管理员禁用。';
+  else if (!group.present) poolBlock = '机器人当前不在该群。';
+  else if (!config.enabled || !config.groupSummary) poolBlock = '群聊手动摘要已暂停。';
+  else if (!config.groupPool) poolBlock = '管理员已全局关闭群聊贡献 API。';
+  else if (group.pool_disabled) poolBlock = '本群的贡献 API 已关闭。';
+  else if (role === 'unverified') poolBlock = '暂时无法向 Telegram 核实机器人管理员身份，请稍后重试。';
+  else if (role === 'member') poolBlock = '机器人缺少本群的管理员身份。';
+  else if (highDensity) poolBlock = densityBlock;
+
+  const mediaBlock = poolBlock ?? (config.groupMedia ? null : '管理员已全局关闭群聊共享内容解析。');
+  return { role, highDensity, poolBlock, mediaBlock };
+}
+
 export function renderSingle(text: string, maxOutput = 500, foldAfter = 25) {
   const limited = clip(redact(text), maxOutput);
   const safe = escape(limited);
@@ -106,27 +130,34 @@ export async function manualSummary(env, owner: string, message, source: Materia
   let notice: Awaited<ReturnType<typeof startProcessingNotice>> = null;
   let answer: string;
   let options: typeof reply & { parse_mode?: 'HTML' } = reply;
+  let notes: string[] = [];
+  let poolBlock: string | null = null;
   try {
     const policy = chat ? await one(env, 'SELECT blocked,present,pool_disabled FROM chats WHERE id=?', chat) : null;
     if (chat && (!policy?.present || policy.blocked)) return;
     if (config.notice) notice = await startProcessingNotice(env, message).catch(() => null);
-    const canReadChat = !chat || await adminOf(env, to, botId(env)).catch(() => false);
-    const from = now - config.densityWindow * minute;
-    const poolAllowed = chat ? config.groupPool && canReadChat && !policy.pool_disabled && !await dense(env, chat, from, now + 1000, size(source.text)) : Boolean(config.privatePool);
-    const { text, notes } = await readMaterial(env, source, poolAllowed && (!chat || Boolean(config.groupMedia)), chat);
+    const sharing = chat ? await groupSharingStatus(env, chat, to, policy, size(source.text), now) : null;
+    poolBlock = sharing ? sharing.poolBlock : config.privatePool ? null : '管理员已关闭私聊使用贡献 API。';
+    const material = await readMaterial(env, source, sharing ? sharing.mediaBlock : poolBlock, chat);
+    const { text } = material;
+    notes = material.notes;
     if (!text.trim()) {
       answer = notes.join('\n') || '这条消息没有可读取的内容，请转发完整正文或附件。';
     } else if (size(text) < config.minText && ['文字', '引用片段', '文件'].includes(source.type)) {
       answer = [tooShort, ...notes].join('\n');
     } else {
-      const allowPool = poolAllowed && (!chat || !await dense(env, chat, from, now + 1000, size(text)));
+      if (chat && !poolBlock && await dense(env, chat, now - config.densityWindow * minute, now + 1000, size(text))) {
+        poolBlock = densityBlock;
+      }
+      const allowPool = !poolBlock;
       const output = await summarize(env, { owner, credential: 'auto', allowPool, chat, text: redact(text), kind: 'single' });
       const suffix = notes.length ? `\n\n${notes.map(escape).join('\n')}` : '';
       answer = `${renderSingle(output, config.maxOutput, config.foldAfter)}${suffix}`;
       options = { ...reply, parse_mode: 'HTML' };
     }
   } catch (error) {
-    answer = modelMessage(error);
+    const lines = notes.length ? notes : error?.code === 'own_key' && poolBlock ? [poolBlock] : [];
+    answer = [modelMessage(error), ...lines].join('\n');
   }
   try {
     return await send(env, to, answer, options);
@@ -139,8 +170,8 @@ export async function groupAccess(env, group: string, user: string) {
   const row = await one(env, 'SELECT * FROM chats WHERE id=? AND blocked=0 AND present=1', group);
   if (!row) return null;
   const identity = await openSeal(env, 'chat', group, row.identity);
-  const [userAdmin, botAdmin] = await Promise.all([adminOf(env, identity.id, user), adminOf(env, identity.id, botId(env))]);
-  return userAdmin && botAdmin ? identity : null;
+  const [userAdmin, botRole] = await Promise.all([adminOf(env, identity.id, user), botAdminStatus(env, identity.id)]);
+  return userAdmin && botRole === 'admin' ? identity : null;
 }
 
 export async function configure(env, group: string, owner: string, changes) {

@@ -5,6 +5,7 @@ import { cancelBroadcast, createBroadcast, reviseBroadcast } from './broadcasts.
 import { editButtons, pageNumber, paginate, prompt, screen } from './ui.ts';
 import { backToPolicy, compatibleSchedule, isPolicyRoute, policyInput, policyMenu } from './policy-menu.ts';
 import { botPolicy, isPolicyKey } from './policy.ts';
+import { groupSharingStatus } from './summaries.ts';
 
 const pageSize = 8;
 const expiry = 47 * 3600000;
@@ -35,13 +36,35 @@ async function changeGroup(context, group: string, field: string, value: number)
   if (!['blocked', 'pool_disabled'].includes(field)) return;
   const row = await one(env, 'SELECT * FROM chats WHERE id=?', group);
   if (!row) return screen(context, '群聊已不存在。', [], 'ag');
-  if (row[field] === value) return adminMenu(context, 'ac', group);
+  const sharing = field === 'pool_disabled';
+  const edit = `${sharing ? 'agh' : 'ac'}:${group}`;
+  if (row[field] === value) return adminMenu(context, sharing ? 'agh' : 'ac', group);
   const action = await saveAdminChange(env, actor, 'group', group, { blocked: row.blocked, pool_disabled: row.pool_disabled, version: row.version + 1 },
     stmt(env, `UPDATE chats SET ${field}=?,version=version+1 WHERE id=? AND version=?`, value, group, row.version));
-  if (!action) return screen(context, '群聊状态已变化，请刷新。', [], `ac:${group}`);
+  if (!action) return screen(context, '群聊状态已变化，请刷新。', [], edit);
   if (field === 'blocked' && value) await run(env, `UPDATE chat_events SET sealed=NULL WHERE chat=? AND EXISTS(SELECT 1 FROM chats WHERE id=? AND blocked=1)`, group, group);
   return screen(context, field === 'blocked' ? (value ? '群聊已拉黑。' : '群聊已解除拉黑。') : (value ? '已禁用群聊贡献 API。' : '已恢复群聊贡献 API。'),
-    [editButtons(`au:${action}`, `ac:${group}`)], 'ag');
+    [editButtons(`au:${action}`, edit)], sharing ? `ac:${group}` : 'ag');
+}
+
+async function groupSharingCard(context, row, identity) {
+  const { env } = context;
+  const config = botPolicy(env);
+  const state = await groupSharingStatus(env, row.id, identity.id, row);
+  const roles = { admin: '已确认是群管理员', member: '缺少群管理员身份', unverified: 'Telegram 暂未核实' };
+  const density = !config.densityProtection ? '保护已关闭'
+    : row.blocked || !row.present ? '未检查' : state.highDensity ? '已触发高密度保护' : '低于门槛';
+  const text = [
+    `${identity.title} · 共享解析与贡献 API`,
+    `机器人身份　${state.role ? roles[state.role] : '未检查'}`,
+    `本群贡献权限　${row.pool_disabled ? '已禁用' : '已允许'}`,
+    `最近 ${config.densityWindow} 分钟　${density}`,
+    `共享附件解析　${state.mediaBlock ?? '权限检查已通过，实际解析取决于附件类型和 Workers AI 可用额度。'}`
+  ].join('\n');
+  return screen(context, text, [
+    [button(row.pool_disabled ? '恢复本群贡献 API' : '禁用本群贡献 API', `azp:${row.id}`)],
+    [button('刷新群权限诊断', `agh:${row.id}`), button('全局群聊规则', 'limitscat:density')]
+  ], `ac:${row.id}`);
 }
 
 async function undoChange(context, identifier: string, role: string) {
@@ -66,7 +89,7 @@ async function undoChange(context, identifier: string, role: string) {
   return screen(context, changed(result) ? '已撤销。' : '当前状态有变化，无法撤销这次操作。', [], back);
 }
 
-const adminRoutes = new Set(['ad', 'ar', 'al', 'as', 'ai', 'ap', 'ava', 'avr', 'ag', 'ac', 'ab0', 'ab1', 'az0', 'az1', 'agp', 'azp', 'au', 'an', 'at', 'bu', 'be']);
+const adminRoutes = new Set(['ad', 'ar', 'al', 'as', 'ai', 'ap', 'ava', 'avr', 'ag', 'ac', 'agh', 'ab0', 'ab1', 'az0', 'az1', 'agp', 'azp', 'au', 'an', 'at', 'bu', 'be']);
 export const isAdminRoute = route => adminRoutes.has(route) || isPolicyRoute(route);
 
 export async function adminMenu(context, action: string, value: string) {
@@ -106,18 +129,22 @@ export async function adminMenu(context, action: string, value: string) {
     }));
     return screen(context, list.length ? '群聊管理' : '暂无已接入的群聊。', paginate(rows, page, 'ag', list.length > pageSize), 'ad');
   }
-  if (['ac', 'ab0', 'ab1', 'az0', 'az1', 'agp', 'azp'].includes(action)) {
+  if (['ac', 'agh', 'ab0', 'ab1', 'az0', 'az1', 'agp', 'azp'].includes(action)) {
     const row = await one(env, 'SELECT * FROM chats WHERE id=?', value);
     if (!row) return screen(context, '未找到此群聊。', [], 'ag');
     if (/^a[bz][01]$/.test(action)) return changeGroup(context, value, action.startsWith('ab') ? 'blocked' : 'pool_disabled', Number(action.at(-1)));
     const group = await openSeal(env, 'chat', value, row.identity);
+    if (action === 'agh') return groupSharingCard(context, row, group);
     const block = row.blocked ? '解除拉黑' : '拉黑群聊';
     const pool = row.pool_disabled ? '恢复贡献 API' : '禁用贡献 API';
     if (action === 'agp' || action === 'azp') {
-      const caption = action === 'agp' ? block : pool;
-      return screen(context, `确定对「${group.title}」执行「${caption}」？`, [[button('确认', `${action === 'agp' ? `ab${Number(!row.blocked)}` : `az${Number(!row.pool_disabled)}`}:${value}`)]], `ac:${value}`);
+      const blocking = action === 'agp';
+      const caption = blocking ? block : pool;
+      return screen(context, `确定对「${group.title}」执行「${caption}」？`, [[button('确认', `${blocking ? `ab${Number(!row.blocked)}` : `az${Number(!row.pool_disabled)}`}:${value}`)]], `${blocking ? 'ac' : 'agh'}:${value}`);
     }
-    return screen(context, `${group.title}\n机器人：${row.blocked ? '已禁用' : '正常'}\n贡献 API：${row.pool_disabled ? '禁用' : '允许'}`, [[button(block, `agp:${value}`)], [button(pool, `azp:${value}`)]], 'ag');
+    return screen(context, `${group.title}\n机器人　${row.blocked ? '已禁用' : row.present ? '已接入' : '不在群内'}`, [
+      [button('共享解析与贡献 API', `agh:${value}`)], [button(block, `agp:${value}`)]
+    ], 'ag');
   }
   if (action === 'au') return undoChange(context, value, role);
   if (action === 'an') return screen(context, '公告发布 · 选择发送范围', [[button('私聊用户', 'at:people'), button('群聊', 'at:chats')], [button('私聊和群聊', 'at:all')]], 'ad');
