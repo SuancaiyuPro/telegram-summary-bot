@@ -1,9 +1,14 @@
 import { tag } from './security.ts';
-import { changed, one, run } from './storage.ts';
-import { telegram } from './telegram.ts';
+import { one, run } from './storage.ts';
+import { telegram, TelegramError } from './telegram.ts';
 
 export const updates = ['message', 'edited_message', 'callback_query', 'my_chat_member', 'chat_member'];
-const key = 'webhook-v1';
+const statusKey = 'webhook-status-v2';
+const leaseKey = 'webhook-lease-v2';
+
+async function writeStatus(env, value: string) {
+  await run(env, `INSERT INTO runtime_state VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value`, statusKey, value);
+}
 
 export async function verifyWebhook(env, now: number) {
   if (env.SYNC_TELEGRAM_WEBHOOK !== '1' || !env.BOT_TOKEN || !env.WEBHOOK_SECRET) return;
@@ -13,23 +18,40 @@ export async function verifyWebhook(env, now: number) {
   await tag(env, 'health', 'ready');
   const target = `${origin.origin}/telegram`;
   const claim = String(now);
-  const result = await run(env, `INSERT INTO runtime_state VALUES(?,?)
+  if ((await webhookStatus(env)).webhookReady) return;
+  const lease = await one(env, `INSERT INTO runtime_state VALUES(?,?)
     ON CONFLICT(name) DO UPDATE SET value=excluded.value
-    WHERE runtime_state.value <> 'verified' AND CAST(runtime_state.value AS INTEGER) < ?`, key, claim, now - 2 * 60000);
-  if (!changed(result)) return;
+    WHERE CAST(runtime_state.value AS INTEGER) <= ? RETURNING name`, leaseKey, claim, now - 2 * 60000);
+  if (!lease) return;
 
-  const current = await telegram(env, 'getWebhookInfo', {});
-  if (current.url && current.url !== target) return; // A different endpoint requires an explicit cutover.
-  const bot = await telegram(env, 'getMe', {});
-  if (bot.username?.toLowerCase() !== env.BOT_USERNAME?.toLowerCase()) return;
-  const configured = await telegram(env, 'setWebhook', { url: target, secret_token: env.WEBHOOK_SECRET,
-    drop_pending_updates: false, allowed_updates: updates, ...(current.max_connections ? { max_connections: current.max_connections } : {}) });
-  if (configured !== true) return;
-  const check = await telegram(env, 'getWebhookInfo', {});
-  if (check.url !== target || !updates.every(update => check.allowed_updates?.includes(update))) return;
-  await run(env, `UPDATE runtime_state SET value='verified' WHERE name=? AND value=?`, key, claim);
+  let stage = 'read-existing';
+  try {
+    const current = await telegram(env, 'getWebhookInfo', {});
+    if (current.url && current.url !== target) return writeStatus(env, 'endpoint-mismatch');
+    stage = 'check-identity';
+    const bot = await telegram(env, 'getMe', {});
+    if (bot.username?.toLowerCase() !== env.BOT_USERNAME?.toLowerCase()) return writeStatus(env, 'bot-mismatch');
+    stage = 'register';
+    const configured = await telegram(env, 'setWebhook', { url: target, secret_token: env.WEBHOOK_SECRET,
+      drop_pending_updates: false, allowed_updates: updates, ...(current.max_connections ? { max_connections: current.max_connections } : {}) });
+    if (configured !== true) return writeStatus(env, 'registration-unconfirmed');
+    stage = 'verify-registration';
+    const check = await telegram(env, 'getWebhookInfo', {});
+    const complete = check.url === target && updates.every(update => check.allowed_updates?.includes(update));
+    return writeStatus(env, complete ? 'verified' : 'subscription-unconfirmed');
+  } catch (error) {
+    const code = error instanceof TelegramError ? error.code : 0;
+    return writeStatus(env, `${stage}-${[400, 401, 403, 429].includes(code) ? code : 'unavailable'}`);
+  }
 }
 
-export async function webhookVerified(env) {
-  return (await one(env, 'SELECT value FROM runtime_state WHERE name=?', key))?.value === 'verified';
+export async function webhookStatus(env) {
+  const current = await one(env, 'SELECT value FROM runtime_state WHERE name=?', statusKey);
+  if (!current) {
+    const previous = await one(env, "SELECT 1 AS verified FROM runtime_state WHERE name='webhook-v1' AND value='verified'");
+    if (previous) return { webhookReady: true };
+  }
+  if (current?.value === 'verified') return { webhookReady: true };
+  const diagnostic = /^(?:endpoint-mismatch|bot-mismatch|registration-unconfirmed|subscription-unconfirmed|(?:read-existing|check-identity|register|verify-registration)-(?:400|401|403|429|unavailable))$/;
+  return current && diagnostic.test(current.value) ? { webhookReady: false, webhookStatus: current.value } : { webhookReady: false };
 }
