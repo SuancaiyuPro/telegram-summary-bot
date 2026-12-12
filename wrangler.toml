@@ -1,0 +1,19 @@
+name = "telegram-summary-bot"
+main = "src/worker.js"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+preview_urls = false
+keep_vars = true
+
+[ai]
+binding = "AI"
+
+[[workflows]]
+name = "telegram-summaries"
+binding = "SUMMARIES"
+class_name = "SummaryWorkflow"
+
+[workflows.default_retention]
+success_retention = "1 day"
+error_retention = "1 day"

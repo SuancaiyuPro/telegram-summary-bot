@@ -1,0 +1,15 @@
+{
+  "name": "telegram-summary-bot",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "test": "node --test",
+    "deploy": "wrangler deploy",
+    "webhook": "node --env-file=.dev.vars scripts/webhook.js"
+  },
+  "devDependencies": {
+    "wrangler": "^4.148.0"
+  }
+}
