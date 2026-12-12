@@ -10,7 +10,7 @@ import { budgetWindow, reserve } from '../src/models.ts';
 import { configure, dense, nextDue, renderSingle } from '../src/summaries.ts';
 import { cancelBroadcast, createBroadcast, reviseBroadcast, runBroadcasts } from '../src/broadcasts.ts';
 
-const migration = readFileSync(new URL('../migrations/0001_initial.sql', import.meta.url), 'utf8');
+const migration = ['0001_initial.sql', '0002_webhook_registration.sql'].map(name => readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8')).join('\n');
 const person = { id: 4100000001, first_name: 'Check user', username: 'test_integration_user' };
 const other = { id: 4100000002, first_name: 'Other', username: 'test_other_user' };
 const group = { id: -1004100000003, type: 'supergroup', title: 'Test group identity' };
@@ -54,6 +54,7 @@ function fixture(t) {
   let outgoing = 900;
   const calls = [];
   const status = new Map();
+  const webhook = { url: `${env.PUBLIC_ORIGIN}/telegram`, allowed_updates: ['message'], max_connections: 40 };
   const original = globalThis.fetch;
   t.after(() => { globalThis.fetch = original; });
   globalThis.fetch = async (url, options) => {
@@ -69,6 +70,12 @@ function fixture(t) {
     }
     if (method === 'getChatMember') return Response.json({ ok: true, result: { status: status.get(String(body.user_id)) ?? 'administrator' } });
     if (method === 'getChatAdministrators') return Response.json({ ok: true, result: [{ user: person }, { user: other }] });
+    if (method === 'getWebhookInfo') return Response.json({ ok: true, result: webhook });
+    if (method === 'getMe') return Response.json({ ok: true, result: { username: env.BOT_USERNAME } });
+    if (method === 'setWebhook') {
+      Object.assign(webhook, { url: body.url, allowed_updates: body.allowed_updates });
+      return Response.json({ ok: true, result: true });
+    }
     return Response.json({ ok: true, result: { message_id: ++outgoing } });
   };
 
@@ -96,7 +103,7 @@ function fixture(t) {
     const data = { token, initData: initData(env.BOT_TOKEN, who), key, provider: 'deepseek', label: 'Test summary key', model: '', ...extra };
     return worker.fetch(new Request(`${env.PUBLIC_ORIGIN}/key`, { method: 'POST', headers: { Origin: env.PUBLIC_ORIGIN, 'Content-Type': 'application/json' }, body: JSON.stringify(data) }), env, {});
   }
-  return { database, env, calls, status, update, message, callback, cron, row, lastText, form };
+  return { database, env, calls, status, webhook, update, message, callback, cron, row, lastText, form };
 }
 
 function initData(token, user, time = Math.floor(now() / 1000)) {
@@ -268,4 +275,29 @@ test('local daily scheduling handles timezone and daylight-saving transitions', 
   assert.equal(nextDue('daily', '08:30', 'Asia/Shanghai', stamp('2026-12-12T00:00:00Z')), stamp('2026-12-12T00:30:00Z'));
   assert.equal(nextDue('daily', '02:30', 'America/New_York', stamp('2026-03-08T05:00:00Z')), stamp('2026-03-08T07:00:00Z'));
   assert.equal(nextDue('daily', '01:30', 'America/New_York', stamp('2026-11-01T05:31:00Z')), stamp('2026-11-02T06:30:00Z'));
+});
+
+test('production upgrades subscriptions using legacy secrets and preserves pending updates', async t => {
+  const app = fixture(t);
+  app.env.TG_BOT_TOKEN = app.env.BOT_TOKEN;
+  app.env.TG_WEBHOOK_SECRET = app.env.WEBHOOK_SECRET;
+  delete app.env.BOT_TOKEN;
+  delete app.env.WEBHOOK_SECRET;
+  app.env.SYNC_TELEGRAM_WEBHOOK = '1';
+  const health = async () => worker.fetch(new Request(`${app.env.PUBLIC_ORIGIN}/health`), app.env, {});
+  assert.deepEqual(await (await health()).json(), { ok: true, webhookReady: false });
+  const time = now();
+  app.webhook.url = 'https://other.example.test/telegram';
+  await app.cron(time);
+  assert.ok(!app.calls.some(call => call.method === 'setWebhook'));
+  app.webhook.url = `${app.env.PUBLIC_ORIGIN}/telegram`;
+  await app.cron(time + 180000);
+  await app.cron(time + 360000);
+  const changes = app.calls.filter(call => call.method === 'setWebhook');
+  assert.equal(changes.length, 1);
+  assert.equal(changes[0].body.secret_token, app.env.TG_WEBHOOK_SECRET);
+  assert.equal(changes[0].body.drop_pending_updates, false);
+  assert.equal(changes[0].body.max_connections, 40);
+  assert.ok(changes[0].body.allowed_updates.includes('callback_query'));
+  assert.deepEqual(await (await health()).json(), { ok: true, webhookReady: true });
 });

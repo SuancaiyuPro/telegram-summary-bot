@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { writeFileSync, unlinkSync } from 'node:fs';
+import { existsSync, writeFileSync, unlinkSync } from 'node:fs';
 
 const {
   WORKER_NAME, SUMMARY_D1_ID, SUMMARY_D1_NAME, PUBLIC_ORIGIN, BOT_USERNAME, DATA_KEY_VERSION,
@@ -11,15 +11,17 @@ function fail(message) {
   process.exit(1);
 }
 
-if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(WORKER_NAME ?? '') ||
+const production = !WORKER_NAME || WORKER_NAME === 'telegram-summary-bot';
+
+if (production && (WORKERS_CI_BRANCH !== 'main' || !existsSync('wrangler.toml'))) fail('Production deployment requires the main branch in Workers Builds.');
+if (!production && (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(WORKER_NAME) ||
     !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(SUMMARY_D1_ID ?? '') ||
     !/^[a-zA-Z0-9_-]{1,64}$/.test(SUMMARY_D1_NAME ?? '') ||
     !/^[a-zA-Z0-9_]{5,32}$/.test(BOT_USERNAME ?? '') ||
-    !/^[a-zA-Z0-9_-]{1,20}$/.test(DATA_KEY_VERSION ?? '')) fail('Missing or invalid deployment configuration. See README.');
+    !/^[a-zA-Z0-9_-]{1,20}$/.test(DATA_KEY_VERSION ?? ''))) fail('Missing or invalid deployment configuration. See README.');
 
 const origin = URL.parse(PUBLIC_ORIGIN ?? '');
-if (origin?.protocol !== 'https:' || origin.origin !== PUBLIC_ORIGIN) fail('PUBLIC_ORIGIN must be an HTTPS origin.');
-if (WORKER_NAME === 'telegram-summary-bot' && WORKERS_CI_BRANCH !== 'main') fail('Production deployment requires the main branch in Workers Builds.');
+if (!production && (origin?.protocol !== 'https:' || origin.origin !== PUBLIC_ORIGIN)) fail('PUBLIC_ORIGIN must be an HTTPS origin.');
 
 const vars = { PUBLIC_ORIGIN, BOT_USERNAME, DATA_KEY_VERSION };
 for (const [name, value] of Object.entries({ POOL_MAX_MESSAGES_PER_HOUR, POOL_MAX_CHARS_PER_HOUR })) {
@@ -27,8 +29,8 @@ for (const [name, value] of Object.entries({ POOL_MAX_MESSAGES_PER_HOUR, POOL_MA
   if (value !== undefined) vars[name] = value;
 }
 
-const config = 'wrangler.generated.json';
-writeFileSync(config, JSON.stringify({
+const config = production ? 'wrangler.toml' : 'wrangler.generated.json';
+if (!production) writeFileSync(config, JSON.stringify({
   name: WORKER_NAME, main: 'src/worker.ts', compatibility_date: '2026-06-01',
   keep_vars: true, observability: { enabled: false }, vars,
   triggers: { crons: ['* * * * *'] },
@@ -48,6 +50,6 @@ try {
     }
   }
 } finally {
-  unlinkSync(config);
+  if (!production) unlinkSync(config);
 }
 if (!success) process.exitCode = 1;

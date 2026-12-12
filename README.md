@@ -32,8 +32,8 @@ API Key 通过私聊打开的 HTTPS Mini App 提交。服务器验证 Telegram `
 
 | Worker Secret | 内容 |
 | --- | --- |
-| `BOT_TOKEN` | BotFather 分配的 Token |
-| `WEBHOOK_SECRET` | 32–256 字符随机 URL 安全文本 |
+| `BOT_TOKEN` | BotFather 分配的 Token，生产 Worker 可继续使用已保存的 `TG_BOT_TOKEN` |
+| `WEBHOOK_SECRET` | 32–256 字符随机 URL 安全文本，生产 Worker 可继续使用已保存的 `TG_WEBHOOK_SECRET` |
 | `DATA_KEYS` | JSON 对象，键是版本号，值是 32 字节随机值的标准 Base64 编码 |
 | `LOOKUP_KEY` | 另一把独立的 32 字节随机值，标准 Base64 编码 |
 | `SUPER_ADMIN_ID` | 初始超级管理员 Telegram 数字 ID |
@@ -43,9 +43,9 @@ API Key 通过私聊打开的 HTTPS Mini App 提交。服务器验证 Telegram `
 ## GitHub + Cloudflare Workers 自动部署
 
 1. 在 Cloudflare 建一个专用 D1 数据库。在原有生产 Worker 的 **Settings → Builds** 连接此 GitHub 仓库，生产分支用 `main`。测试可在独立 Worker 上连接重建分支。
-2. 在 Workers Builds 设置 `NODE_VERSION=24`，构建命令 `node --test`，部署命令 `npm run deploy`。构建凭据需能部署目标 Worker 并执行目标 D1 的迁移。GitHub Actions 也会运行本地风格测试。
-3. 在 **Build variables** 填写 `WORKER_NAME`、`SUMMARY_D1_NAME`、`SUMMARY_D1_ID`、`PUBLIC_ORIGIN`、`BOT_USERNAME` 和 `DATA_KEY_VERSION`。生产名是 `telegram-summary-bot`，用户名填 `SummaryRobot_bot`，`PUBLIC_ORIGIN` 填已核对的 HTTPS 源地址。该地址应与生产 Telegram Webhook 对应。可选 `POOL_MAX_MESSAGES_PER_HOUR` 和 `POOL_MAX_CHARS_PER_HOUR`。
-4. 部署脚本先应用 D1 迁移，再部署 Worker。正式切换时先核对生产路由、原有 Worker 版本和 Secrets。访问 `/health` 检查 D1 与加密配置后，用已从安全存储载入的 `BOT_TOKEN`、`WEBHOOK_SECRET`、`PUBLIC_ORIGIN` 执行 `npm run webhook -- --set`。脚本保留待投递更新，并启用消息、编辑消息、按钮回调和群成员权限更新。
+2. 在 Workers Builds 使用 Node 24（仓库含 `.node-version`），构建命令 `node --test`，部署命令 `npm run deploy`。构建凭据需能部署目标 Worker 并执行目标 D1 的迁移。GitHub Actions 也会运行测试。
+3. 生产使用 `wrangler.toml` 中已核对的地址、D1 绑定、机器人用户名及密钥版本。部署到独立测试 Worker 时，在 **Build variables** 填写 `WORKER_NAME`、`SUMMARY_D1_NAME`、`SUMMARY_D1_ID`、`PUBLIC_ORIGIN`、`BOT_USERNAME` 和 `DATA_KEY_VERSION`。可选 `POOL_MAX_MESSAGES_PER_HOUR` 和 `POOL_MAX_CHARS_PER_HOUR`。
+4. 部署脚本先应用 D1 迁移，再部署 Worker。当前生产配置会在部署后核对机器人用户名，并更新同地址 Webhook 的订阅类型，保留待投递更新。`/health` 显示加密与 D1 状态，`webhookReady: true` 表示已核对更新后的订阅。如果旧 Webhook 指向不同地址，需用已从安全存储载入的 `BOT_TOKEN`、`WEBHOOK_SECRET`、`PUBLIC_ORIGIN` 执行 `npm run webhook -- --set`。测试 Worker 也用该脚本设置 Webhook。
 5. `npm run webhook -- --status` 检查是否绑定到目标源地址。用测试机器人验证添加 API、用户与群聊权限、引用总结、定时任务以及撤销公告，再切生产。回滚时恢复此前 Worker 版本和 Webhook 设置；独立 D1 可继续保留供安全检查。
 
 Worker 的 Telegram 入站地址是 `POST /telegram`，健康检查为 `GET /health`。`node --test` 使用内存 SQLite 和模拟上游测试，不需要真实 Token、真实 API Key 或网络。

@@ -6,10 +6,20 @@ import { intake } from './intake.ts';
 import { handleInput, menu } from './menu.ts';
 import { screen } from './ui.ts';
 import { runBroadcasts } from './broadcasts.ts';
+import { verifyWebhook, webhookVerified } from './setup-webhook.ts';
 
 const minute = 60000;
 const day = 24 * 60 * minute;
 const groupTypes = new Set(['group', 'supergroup']);
+const legacyRuntime = new WeakMap();
+
+function runtimeEnv(env) {
+  if (env.BOT_TOKEN && env.WEBHOOK_SECRET) return env;
+  if (!legacyRuntime.has(env)) {
+    legacyRuntime.set(env, { ...env, BOT_TOKEN: env.BOT_TOKEN || env.TG_BOT_TOKEN, WEBHOOK_SECRET: env.WEBHOOK_SECRET || env.TG_WEBHOOK_SECRET });
+  }
+  return legacyRuntime.get(env);
+}
 
 function commandOf(env, text: string) {
   const match = text?.match(/^\/([a-zA-Z]+)(?:@([a-zA-Z0-9_]+))?(?:\s|$)/);
@@ -150,6 +160,7 @@ async function scheduled(env, now: number) {
   const pending = await all(env, "SELECT id FROM inbox WHERE state='pending' AND created>? ORDER BY id LIMIT 6", now - 20 * minute);
   await Promise.allSettled([
     ...pending.map(row => processInbox(env, row.id)), runSchedules(env, now), runBroadcasts(env, now),
+    verifyWebhook(env, now),
     env.DB.batch([
       stmt(env, 'DELETE FROM forms WHERE expires<=?', now),
       stmt(env, 'DELETE FROM sessions WHERE expires<=?', now),
@@ -163,13 +174,15 @@ async function scheduled(env, now: number) {
 }
 
 export default {
-  async fetch(request: Request, env, context) {
+  async fetch(request: Request, bindings, context) {
+    const env = runtimeEnv(bindings);
     const path = new URL(request.url).pathname;
     try {
       if (path === '/health' && request.method === 'GET') {
         if (!env.DB || !env.BOT_TOKEN || !env.WEBHOOK_SECRET || !/^[1-9]\d{0,15}$/.test(env.SUPER_ADMIN_ID ?? '') || !env.PUBLIC_ORIGIN) return new Response('unavailable', { status: 503 });
         await Promise.all([one(env, 'SELECT id FROM people LIMIT 1'), tag(env, 'health', 'ready')]);
-        return Response.json({ ok: true }, { headers: { 'Cache-Control': 'no-store' } });
+        const webhookReady = env.SYNC_TELEGRAM_WEBHOOK === '1' ? await webhookVerified(env) : undefined;
+        return Response.json({ ok: true, webhookReady }, { headers: { 'Cache-Control': 'no-store' } });
       }
       if (path === '/telegram') return await webhook(request, env, context);
       if (['/key', '/key.js', '/key.css'].includes(path)) return await intake(request, env, path);
@@ -178,7 +191,7 @@ export default {
       return new Response('unavailable', { status: 503, headers: { 'Cache-Control': 'no-store' } });
     }
   },
-  scheduled(controller, env, context) {
-    context.waitUntil(scheduled(env, controller.scheduledTime).catch(() => {}));
+  scheduled(controller, bindings, context) {
+    context.waitUntil(scheduled(runtimeEnv(bindings), controller.scheduledTime).catch(() => {}));
   }
 };

@@ -1,0 +1,23 @@
+name = "telegram-summary-bot"
+main = "src/worker.ts"
+compatibility_date = "2026-06-01"
+workers_dev = true
+keep_vars = true
+
+[observability]
+enabled = false
+
+[vars]
+BOT_USERNAME = "SummaryRobot_bot"
+PUBLIC_ORIGIN = "https://telegram-summary-bot.2389078986.workers.dev"
+DATA_KEY_VERSION = "v1"
+SYNC_TELEGRAM_WEBHOOK = "1"
+
+[triggers]
+crons = ["* * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "telegram-summary-bot-data"
+database_id = "52b1fdd0-2af2-44b9-af87-30c06d72bc04"
+migrations_dir = "migrations"
