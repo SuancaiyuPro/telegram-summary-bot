@@ -3,7 +3,7 @@ const VISIBLE_URL = /https?:\/\/[^\s<>"'，。！？；）】]+/giu;
 const PAGE_LIMIT = 768 * 1024;
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 
-function publicArticleUrl(value, base) {
+export function publicArticleUrl(value, base) {
   if (typeof value !== "string" || value.length > 2048) return null;
   let url;
   try {

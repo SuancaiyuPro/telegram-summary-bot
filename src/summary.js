@@ -39,19 +39,28 @@ async function download(token, file) {
   return new Response(bounded).arrayBuffer();
 }
 
-export async function readSource(env, source) {
+export async function readSource(env, source, readInstantView) {
   const parts = [source.text];
   const notes = [source.note].filter(Boolean);
   if (source.article) {
     let body = "";
+    let fromInstantView = false;
     try {
       if (source.article.url) body = await readArticle(source.article.url);
     } catch {
       // Keep the Telegram material available if the public page cannot be read.
     }
+    if (!body && source.article.url && readInstantView) {
+      try {
+        body = await readInstantView(source.article.url);
+        fromInstantView = Boolean(body);
+      } catch {
+        // An unavailable preview must not prevent summarizing the original message.
+      }
+    }
     if (body) {
       parts.unshift(body);
-      notes.push("摘要包含链接中的可读网页内容。");
+      notes.push(fromInstantView ? "摘要根据 Telegram 即时预览的可读正文生成。" : "摘要包含链接中的可读网页内容。");
     } else if (source.article.only && !source.file) {
       return {
         text: "",

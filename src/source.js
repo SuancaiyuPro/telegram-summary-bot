@@ -140,6 +140,9 @@ export function makeJob(update, env) {
     messageId: message.message_id,
     threadId: message.is_topic_message ? message.message_thread_id : undefined,
   };
+  if (isPrivate && Number.isSafeInteger(message.from?.id) && message.from.id === message.chat.id) {
+    job.privateUserId = message.from.id;
+  }
   const name = command?.[1]?.toLowerCase();
   if (name === "id") {
     return { ...job, reply: `你的 Telegram ID：${message.from?.id ?? "未知"}\n当前聊天 ID：${message.chat.id}` };

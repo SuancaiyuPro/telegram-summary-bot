@@ -3,6 +3,30 @@ import test from "node:test";
 import { clip, FILE_LIMIT, makeJob } from "../src/source.js";
 import { readSource, summarize } from "../src/summary.js";
 import { handleWebhook } from "../src/webhook.js";
+import { instantViewText } from "../src/instant-view-text.js";
+
+test("falls back to readable Instant View content when a public article fails", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 403 }));
+  const url = "https://example.org/article";
+  const text = "这段正文通过 Telegram 即时预览取得，机器人可以对它进行总结。".repeat(3);
+  const result = await readSource({}, { text: url, article: { url, only: true } }, async (value) => {
+    assert.equal(value, url);
+    return text;
+  });
+  assert.ok(result.text.startsWith(text));
+  assert.match(result.notes.join(""), /Telegram 即时预览/);
+});
+
+test("extracts nested Instant View text and rejects a title without a body", () => {
+  const plain = (text) => ({ _: "textPlain", text });
+  const title = { _: "pageBlockTitle", text: plain("文章标题".repeat(30)) };
+  const paragraph = "正文文字保留其中的链接文字。".repeat(7);
+  const body = { _: "pageBlockParagraph", text: { _: "textConcat", texts: [
+    plain(paragraph), { _: "textUrl", text: plain("链接标签"), url: "https://example.org" },
+  ] } };
+  assert.equal(instantViewText({ blocks: [title] }), "");
+  assert.equal(instantViewText({ blocks: [{ _: "pageBlockDetails", blocks: [body] }] }), paragraph + "链接标签");
+});
 
 const config = { BOT_USERNAME: "TestSummaryBot" };
 const update = (message) => ({

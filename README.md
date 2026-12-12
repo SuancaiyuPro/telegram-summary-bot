@@ -42,6 +42,17 @@
 
 默认由 Cloudflare Workers AI 处理提交的内容。配置 DeepSeek 密钥后，附件仍由 Workers AI 解析，提取出的文字和引文会发到 DeepSeek 生成摘要。Cloudflare Workflows 保留处理状态 1 天，方便后台恢复并减少 Telegram 重复投递产生的重复摘要。
 
+## 即时预览
+
+此功能使用现有 Worker 的一项可选密钥。配置后，只有指定主账号在机器人私聊中提交公开链接、且原网页读取失败时，才会用闲置账号尝试获取 Telegram 即时预览正文。部分缓存和只有标题的预览按读取失败处理。
+
+1. 用主账号向机器人发送 `/id`，记下自己的 Telegram ID。
+2. 在项目目录运行 `npm ci` 和 `npx wrangler login`，登录已部署这台机器人的 Cloudflare 账号。
+3. 运行 `npm run instant-view:authorize -- <文章链接>`，按提示在本地输入主账号 ID 和闲置账号的 API ID、API Hash 与登录验证码。这一步会先测试文章正文。成功后，脚本直接把会话写入现有 Worker 的 `TG_INSTANT_VIEW` Secret。
+4. 用主账号在机器人私聊中重试原链接。读到预览正文时，机器人会在摘要后注明来源。
+
+登录会话可代表闲置账号操作，请只放在 Cloudflare Secret。停用时可删除 `TG_INSTANT_VIEW`，然后在闲置账号「设置 → 设备」结束这次登录会话。
+
 ## 本地验证
 
 ```sh

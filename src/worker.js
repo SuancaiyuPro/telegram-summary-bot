@@ -1,4 +1,5 @@
 import { WorkflowEntrypoint } from "cloudflare:workers";
+import { instantViewReader } from "./instant-view.js";
 import { readSource, summarize } from "./summary.js";
 import { sendReply } from "./telegram.js";
 import { handleWebhook } from "./webhook.js";
@@ -14,7 +15,7 @@ export class SummaryWorkflow extends WorkflowEntrypoint {
       const content = await step.do("read Telegram source", {
         ...noRetry,
         timeout: "2 minutes",
-      }, () => readSource(this.env, job.source));
+      }, () => readSource(this.env, job.source, instantViewReader(this.env.TG_INSTANT_VIEW, job.privateUserId)));
       reply = await step.do("summarize content", {
         ...noRetry,
         timeout: "2 minutes",
