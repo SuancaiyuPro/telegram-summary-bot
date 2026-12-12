@@ -16,11 +16,12 @@ export async function handleWebhook(request, env) {
   const url = new URL(request.url);
   const { pathname } = url;
   const setup = pathname === "/setup" && env.ENABLE_WEBHOOK_SETUP === "1";
+  const diagnostic = pathname === "/diagnostics/telegram";
   if (request.method === "GET" && pathname === "/health") {
     const configured = Boolean(env.TG_BOT_TOKEN && env.TG_WEBHOOK_SECRET && env.BOT_USERNAME);
     return Response.json({ configured }, { status: configured ? 200 : 503 });
   }
-  if (pathname !== "/telegram" && !setup) return new Response(null, { status: 404 });
+  if (pathname !== "/telegram" && !setup && !diagnostic) return new Response(null, { status: 404 });
   if (request.method !== "POST") return new Response(null, { status: 405 });
   if (!env.TG_BOT_TOKEN || !env.TG_WEBHOOK_SECRET || !env.BOT_USERNAME) {
     return new Response(null, { status: 503 });
@@ -30,6 +31,14 @@ export async function handleWebhook(request, env) {
     return new Response(null, { status: 403 });
   }
   if (setup) return configureWebhook(env, url);
+  if (diagnostic) {
+    try {
+      const bot = await telegram(env.TG_BOT_TOKEN, "getMe");
+      return Response.json({ reachable: true, username: bot.username });
+    } catch (error) {
+      return Response.json({ reachable: false, error: error instanceof Error ? error.message : "Unknown error" });
+    }
+  }
 
   const update = await request.json().catch(() => null);
   if (!update || typeof update !== "object") return new Response(null, { status: 400 });
