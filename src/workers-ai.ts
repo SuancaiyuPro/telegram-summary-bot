@@ -18,13 +18,14 @@ export function workersAiEnabled(env) {
 }
 
 export async function reserveWorkersAi(env, reservation: number, chat?: string, now = Date.now()) {
-  const dailyLimit = botPolicy(env).aiDaily;
+  const { aiDaily: dailyLimit, groupPool } = botPolicy(env);
   if (!workersAiEnabled(env) || reservation > dailyLimit) return false;
   const window = Math.floor(now / day) * day;
   const accepted = await run(env, `INSERT INTO workers_ai_usage(day,estimated_neurons)
-    SELECT ?,? WHERE ? IS NULL OR EXISTS(SELECT 1 FROM chats WHERE id=? AND present=1 AND blocked=0 AND pool_disabled=0)
+    SELECT ?,? WHERE ? IS NULL OR EXISTS(SELECT 1 FROM chats WHERE id=? AND present=1 AND blocked=0 AND pool_disabled=0
+    AND COALESCE((SELECT value FROM group_policy WHERE group_id=chats.id AND key='groupPool'),?)=1)
     ON CONFLICT(day) DO UPDATE SET estimated_neurons=workers_ai_usage.estimated_neurons+excluded.estimated_neurons
-    WHERE workers_ai_usage.estimated_neurons+excluded.estimated_neurons <= ?`, window, reservation, chat ?? null, chat ?? null, dailyLimit);
+    WHERE workers_ai_usage.estimated_neurons+excluded.estimated_neurons <= ?`, window, reservation, chat ?? null, chat ?? null, groupPool, dailyLimit);
   return changed(accepted);
 }
 

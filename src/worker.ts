@@ -1,6 +1,6 @@
 import { equalText, openSeal, readJson, seal, tag } from './security.ts';
 import { all, chatTag, identifyChat, one, rememberPerson, run, stmt } from './storage.ts';
-import { adminOf, botAdminStatus, replyOptions, send, telegram } from './telegram.ts';
+import { adminOf, botAdminStatus, botReadsGroupMessages, replyOptions, send, telegram } from './telegram.ts';
 import { capture, manualSummary, runSchedules } from './summaries.ts';
 import { intake } from './intake.ts';
 import { handleInput, menu } from './menu.ts';
@@ -96,8 +96,16 @@ async function refreshManagers(env, group: string, to: string) {
 
 async function membership(env, update) {
   if (!groupTypes.has(update.chat?.type)) return;
-  const present = !['left', 'kicked'].includes(update.new_chat_member?.status) && update.new_chat_member?.is_member !== false;
+  const isPresent = member => ['creator', 'administrator', 'member'].includes(member?.status) ||
+    (member?.status === 'restricted' && member.is_member === true);
+  const present = isPresent(update.new_chat_member);
   const group = await identifyChat(env, update.chat, present);
+  if (Number.isSafeInteger(update.date) && (!present || !isPresent(update.old_chat_member))) {
+    const at = update.date * 1000;
+    const fullRead = present && await botReadsGroupMessages(env);
+    await run(env, 'UPDATE chats SET full_read_since=?,read_membership_at=? WHERE id=? AND read_membership_at<=? AND present=?',
+      fullRead ? at : null, at, group, at, Number(present));
+  }
   if (update.new_chat_member?.status !== 'administrator') {
     await env.DB.batch([
       stmt(env, 'DELETE FROM managed_chats WHERE chat=?', group),

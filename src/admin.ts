@@ -6,6 +6,7 @@ import { editButtons, pageNumber, paginate, prompt, screen } from './ui.ts';
 import { backToPolicy, compatibleSchedule, isPolicyRoute, policyInput, policyMenu } from './policy-menu.ts';
 import { botPolicy, isPolicyKey } from './policy.ts';
 import { groupSharingStatus } from './summaries.ts';
+import { groupPolicyInput, groupPolicyMenu, isGroupPolicyRoute, undoGroupRule } from './group-policy-menu.ts';
 
 const pageSize = 8;
 const expiry = 47 * 3600000;
@@ -48,10 +49,9 @@ async function changeGroup(context, group: string, field: string, value: number)
 }
 
 async function groupSharingCard(context, row, identity) {
-  const { env } = context;
-  const config = botPolicy(env);
-  const state = await groupSharingStatus(env, row.id, identity.id, row);
-  const roles = { admin: '已确认是群管理员', member: '缺少群管理员身份', unverified: 'Telegram 暂未核实' };
+  const state = await groupSharingStatus(context.env, row.id, identity.id, row, { inspect: true });
+  const { config } = state;
+  const roles = { admin: '已确认是群管理员', member: '普通成员', absent: '未确认在群内', unverified: 'Telegram 暂未核实' };
   const density = !config.densityProtection ? '保护已关闭'
     : row.blocked || !row.present ? '未检查' : state.highDensity ? '已触发高密度保护' : '低于门槛';
   const text = [
@@ -59,11 +59,12 @@ async function groupSharingCard(context, row, identity) {
     `机器人身份　${state.role ? roles[state.role] : '未检查'}`,
     `本群贡献权限　${row.pool_disabled ? '已禁用' : '已允许'}`,
     `最近 ${config.densityWindow} 分钟　${density}`,
-    `共享附件解析　${state.mediaBlock ?? '权限检查已通过，实际解析取决于附件类型和 Workers AI 可用额度。'}`
+    `共享附件解析　${state.mediaBlock ?? '权限检查已通过，实际解析取决于附件类型和 Workers AI 可用额度。'}`,
+    `非管理员解析引用　${state.memberMode ? '本群引用附件可用' : config.memberQuoteMedia ? '已开启' : '已关闭'}`
   ].join('\n');
   return screen(context, text, [
     [button(row.pool_disabled ? '恢复本群贡献 API' : '禁用本群贡献 API', `azp:${row.id}`)],
-    [button('刷新群权限诊断', `agh:${row.id}`), button('全局群聊规则', 'limitscat:density')]
+    [button('刷新群权限诊断', `agh:${row.id}`), button('当前群聊规则', `gr:${row.id}`)]
   ], `ac:${row.id}`);
 }
 
@@ -82,6 +83,10 @@ async function undoChange(context, identifier: string, role: string) {
     const guard = compatibleSchedule(env, action.target, old.value);
     command = stmt(env, `UPDATE bot_policy SET value=?,version=version+1 WHERE key=? AND version=? AND ${guard.sql}`, old.value, action.target, old.version, ...guard.args);
     back = backToPolicy(action.target);
+  } else if (action.kind === 'group-policy') {
+    const undo = undoGroupRule(env, action.target, old);
+    if (!undo) return screen(context, '无法撤销此群聊规则。', [], 'ag');
+    ({ command, back } = undo);
   } else {
     command = stmt(env, 'UPDATE chats SET blocked=?,pool_disabled=?,version=version+1 WHERE id=? AND version=?', old.blocked, old.pool_disabled, action.target, old.version);
   }
@@ -90,13 +95,14 @@ async function undoChange(context, identifier: string, role: string) {
 }
 
 const adminRoutes = new Set(['ad', 'ar', 'al', 'as', 'ai', 'ap', 'ava', 'avr', 'ag', 'ac', 'agh', 'ab0', 'ab1', 'az0', 'az1', 'agp', 'azp', 'au', 'an', 'at', 'bu', 'be']);
-export const isAdminRoute = route => adminRoutes.has(route) || isPolicyRoute(route);
+export const isAdminRoute = route => adminRoutes.has(route) || isPolicyRoute(route) || isGroupPolicyRoute(route);
 
 export async function adminMenu(context, action: string, value: string) {
   const { env, actor } = context;
   const role = await roleOf(env, actor);
   if (role === 'user') return screen(context, '需要机器人管理员权限。', [], 'home');
   if (action === 'ad') return screen(context, '管理员', [[button('全局开关与限制', 'limits')], [button('管理员管理', 'ar')], [button('公告发布', 'an')], [button('群聊管理', 'ag')]], 'home');
+  if (isGroupPolicyRoute(action)) return groupPolicyMenu(context, action, value);
   if (isPolicyRoute(action)) return policyMenu(context, action, value);
   if (action === 'ar') return screen(context, '管理员管理', [
     ...(role === 'super' ? [[button('搜索用户名', 'as'), button('输入用户 ID', 'ai')]] : []), [button('当前管理员', 'al')]
@@ -166,12 +172,13 @@ export async function adminMenu(context, action: string, value: string) {
   }
 }
 
-export const isAdminInput = flow => ['as', 'ai', 'announce', 'edit-announcement', 'limits-number'].includes(flow);
+export const isAdminInput = flow => ['as', 'ai', 'announce', 'edit-announcement', 'limits-number', 'group-rule-number'].includes(flow);
 
 export async function adminInput(context, session, text: string) {
   const { env, actor } = context;
   const role = await roleOf(env, actor);
   if (role === 'user') return screen(context, '需要机器人管理员权限。', [], 'home');
+  if (session.view === 'group-rule-number') return groupPolicyInput(context, session, text);
   if (session.view === 'limits-number') return policyInput(context, session, text);
   if (session.view === 'as' || session.view === 'ai') {
     if (role !== 'super') return screen(context, '仅超级管理员可添加管理员。', [], 'ar');

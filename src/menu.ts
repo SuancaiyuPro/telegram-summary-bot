@@ -8,7 +8,7 @@ import { button, clip, send } from './telegram.ts';
 import { pageNumber, paginate, prompt, screen } from './ui.ts';
 import { workersAiEnabled } from './workers-ai.ts';
 import { resetSummaryPrompt, saveSummaryPrompt, summaryPrompt } from './prompts.ts';
-import { botPolicy, scheduleInterval } from './policy.ts';
+import { botPolicy, groupPolicy, scheduleInterval } from './policy.ts';
 import { budgetInput, budgetKeepsSession, budgetMenu, contributionUsage, isBudgetInput, isBudgetRoute } from './contribution-menu.ts';
 import { credentialDetails, credentialModelInput, credentialModelMenu, keyFor, keyLabel } from './credential-model-menu.ts';
 
@@ -58,7 +58,7 @@ async function sharedPool(context) {
   const sources = list.filter(row => Object.hasOwn(providers, row.provider)).map(row => `${providers[row.provider].label} · ${row.total} 把已开启共享`);
   if (workersAiEnabled(context.env)) sources.unshift('Workers AI · 内置免费份额');
   const config = botPolicy(context.env);
-  const summary = !config.enabled || !config.privatePool && !config.groupPool ? '管理员已暂停贡献池调用。' : sources.length ? sources.join('\n') : '暂无已启用的共享来源。';
+  const summary = !config.enabled ? '管理员已暂停贡献池调用。' : sources.length ? sources.join('\n') : '暂无已启用的共享来源。';
   return screen(context, `共享贡献 API\n\n${summary}\n\n没有自有 Key 时，机器人会按群聊权限和剩余额度自动选用。`, [], 'pool');
 }
 
@@ -95,11 +95,11 @@ async function groupPage(context, key: string, group) {
       credential = `${providers[selected.provider].label}${info.label ? ` · ${keyLabel(info)}` : ''}`;
     }
   } else if (row?.credential) credential = '由另一位群管理员绑定';
-  const config = botPolicy(env);
+  const { effective: config } = await groupPolicy(env, key);
   const interval = scheduleInterval(Number(row?.setting ?? 120), config);
   const time = row?.mode === 'daily' ? `每天 ${row.setting}` : `每 ${interval} 分钟`;
   const zone = row?.zone ?? defaultZone;
-  return screen(context, `${group.title}\n定时总结：${!config.enabled || !config.schedules ? '全局已暂停' : row?.active ? '已开启' : '未开启'}\n时间：${time} · ${zone}\n自有 API：${credential}\n本群允许使用贡献 API：${!config.groupPool ? '全局已关闭' : row?.use_pool ? '是' : '否'}`, [
+  return screen(context, `${group.title}\n定时总结：${!config.enabled || !config.schedules ? '全局已暂停' : row?.active ? '已开启' : '未开启'}\n时间：${time} · ${zone}\n自有 API：${credential}\n本群允许使用贡献 API：${!config.groupPool ? '当前群聊规则已关闭' : row?.use_pool ? '是' : '否'}`, [
     [button('设置间隔', `gi:${key}`), button('设置每日时间', `gd:${key}`)],
     [button('设置时区', `gz:${key}`), button('绑定我的 API', `gk:${key}`)],
     [button(row?.use_pool ? '关闭贡献 API' : '允许贡献 API', `${row?.use_pool ? 'gp0' : 'gp1'}:${key}`)],
@@ -111,7 +111,7 @@ async function groupMenu(context, action: string, key: string) {
   const { env, actor, to } = context;
   const group = await groupAccess(env, key, to);
   if (!group) return screen(context, '你和机器人都需要保有此群管理员权限。', [], 'groups');
-  const config = botPolicy(env);
+  const { effective: config } = await groupPolicy(env, key);
   if (action === 'g') return groupPage(context, key, group);
   if (action === 'gi' || action === 'gd' || action === 'gz') {
     const messages = { gi: `发送总结间隔的分钟数，例如 ${scheduleInterval(120, config)}。范围 ${config.scheduleMin}–${config.scheduleMax} 分钟。`, gd: '发送每日总结时间，格式 HH:MM，例如 21:30。', gz: '发送 IANA 时区，例如 Asia/Shanghai 或 Asia/Tokyo。' };

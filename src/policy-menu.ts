@@ -1,11 +1,11 @@
 import { button } from './telegram.ts';
 import { one, saveAdminChange, stmt } from './storage.ts';
-import { defaultPolicy, isPolicyKey, policyDefinitions, readPolicy, validValue, type PolicyKey } from './policy.ts';
+import { defaultPolicy, groupPolicyKeys, isPolicyKey, policyDefinitions, readPolicy, validValue, type PolicyKey } from './policy.ts';
 import { editButtons, prompt, screen } from './ui.ts';
 
-const sections: Record<string, { title: string; keys: PolicyKey[] }> = {
+const sections: Record<string, { title: string; keys: readonly PolicyKey[] }> = {
   service: { title: '总开关与功能', keys: ['enabled', 'privateSummary', 'groupSummary', 'schedules', 'announcements', 'notice'] },
-  density: { title: '群聊贡献与密度', keys: ['groupPool', 'groupMedia', 'densityProtection', 'densityWindow', 'densityMessages', 'densityChars'] },
+  density: { title: '群聊贡献与密度', keys: groupPolicyKeys },
   wording: { title: '字数与显示', keys: ['minText', 'maxInput', 'maxOutput', 'foldAfter', 'promptChars', 'announcementChars'] },
   sources: { title: '网页与附件开关', keys: ['web', 'images', 'audio', 'documents', 'textFiles'] },
   files: { title: '附件大小与时长', keys: ['webKb', 'imageMb', 'audioMb', 'audioMinutes', 'documentMb', 'textMb'] },
@@ -21,7 +21,7 @@ function settingsCategory(key: PolicyKey) {
   return Object.keys(sections).find(category => sections[category].keys.includes(key));
 }
 
-function displayValue(key: PolicyKey, value: number) {
+export function displayValue(key: PolicyKey, value: number) {
   const definition = policyDefinitions[key];
   if (!definition.unit) return value ? '已开启' : '已关闭';
   if ((key === 'foldAfter' || key === 'aiDaily' || key === 'minText') && value === 0) return '已关闭';
@@ -45,7 +45,8 @@ async function saveValue(context, key: PolicyKey, value: number) {
     : stmt(env, `INSERT OR IGNORE INTO bot_policy(key,value) SELECT ?,? WHERE ${guard.sql}`, key, value, ...guard.args);
   const audit = await saveAdminChange(env, actor, 'policy', key, { value: previous, version: (before?.version ?? 0) + 1 }, command);
   if (!audit) return screen(context, '未能保存。请检查最短间隔是否超过最长间隔，或刷新后再试。', [], backToPolicy(key));
-  return screen(context, `已对所有用户和群聊生效。\n${policyDefinitions[key].label} · ${displayValue(key, value)}`, [editButtons(`au:${audit}`, backToPolicy(key))], `limitscat:${settingsCategory(key)}`);
+  const scope = groupPolicyKeys.some(groupKey => groupKey === key) ? '已更新全局规则，继承此项的群聊会使用新值。' : '已对所有用户和群聊生效。';
+  return screen(context, `${scope}\n${policyDefinitions[key].label} · ${displayValue(key, value)}`, [editButtons(`au:${audit}`, backToPolicy(key))], `limitscat:${settingsCategory(key)}`);
 }
 
 async function editValue(context, key: PolicyKey, note = '') {
@@ -58,7 +59,7 @@ export async function policyMenu(context, action: string, value: string) {
   if (action === 'limits') {
     const settings = await readPolicy(context.env);
     const cards = Object.entries(sections).map(([key, section]) => [button(section.title, `limitscat:${key}`)]);
-    return screen(context, `全局开关与限制\n机器人服务 · ${displayValue('enabled', settings.enabled)}\n这里保存的规则适用于所有账号和群聊。`, cards, 'ad');
+    return screen(context, `全局开关与限制\n机器人服务 · ${displayValue('enabled', settings.enabled)}\n群聊贡献与密度规则可为单个群聊单独设置。`, cards, 'ad');
   }
   if (action === 'limitscat' && Object.hasOwn(sections, value)) {
     const settings = await readPolicy(context.env);

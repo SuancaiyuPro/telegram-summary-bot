@@ -14,7 +14,7 @@ import { defaultSummaryPrompt } from '../src/prompts.ts';
 import { publicArticleUrl, readArticle } from '../src/articles.ts';
 import { summarySource } from '../src/sources.ts';
 
-const migration = ['0001_initial.sql', '0002_webhook_registration.sql', '0003_workers_ai_pool.sql', '0004_summary_prompts.sql', '0005_processing_notices.sql', '0006_bot_policy.sql'].map(name => readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8')).join('\n');
+const migration = ['0001_initial.sql', '0002_webhook_registration.sql', '0003_workers_ai_pool.sql', '0004_summary_prompts.sql', '0005_processing_notices.sql', '0006_bot_policy.sql', '0007_group_policy.sql'].map(name => readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8')).join('\n');
 const person = { id: 4100000001, first_name: 'Check user', username: 'test_integration_user' };
 const other = { id: 4100000002, first_name: 'Other', username: 'test_other_user' };
 const group = { id: -1004100000003, type: 'supergroup', title: 'Test group identity' };
@@ -60,7 +60,7 @@ function fixture(t) {
   const status = new Map();
   const files = new Map();
   const pages = new Map();
-  const faults = { deleteRateLimits: 0, botMemberError: 0, botListedAsAdmin: false, adminListError: 0 };
+  const faults = { deleteRateLimits: 0, botMemberError: 0, botListedAsAdmin: false, adminListError: 0, fullGroupRead: false };
   const webhook = { url: `${env.PUBLIC_ORIGIN}/telegram`, allowed_updates: ['message'], max_connections: 40 };
   const commandLists = new Map();
   let menuButton = { type: 'default' };
@@ -100,7 +100,7 @@ function fixture(t) {
       return Response.json({ ok: true, result: [{ user: person }, { user: other }, ...(faults.botListedAsAdmin ? [currentBot] : [])] });
     }
     if (method === 'getWebhookInfo') return Response.json({ ok: true, result: webhook });
-    if (method === 'getMe') return Response.json({ ok: true, result: { username: env.BOT_USERNAME } });
+    if (method === 'getMe') return Response.json({ ok: true, result: { username: env.BOT_USERNAME, can_read_all_group_messages: faults.fullGroupRead } });
     if (method === 'setMyCommands') {
       commandLists.set(`${body.scope.type}:${body.language_code ?? ''}`, body.commands);
       return Response.json({ ok: true, result: true });
@@ -745,6 +745,118 @@ test('group sharing card uses live Telegram permissions and protects admin actio
   await app.callback(person, 'limitsset:groupMedia.0');
   await app.callback(person, `agh:${groupKey}`);
   assert.match(app.lastText(), /已全局关闭群聊共享内容解析/);
+});
+
+test('group rules override only the selected group, inherit changes again after reset, and preserve bans', async t => {
+  const app = fixture(t);
+  const secondGroup = { ...group, id: group.id - 1, title: 'Second group' };
+  const chat = await identifyChat(app.env, group, true);
+  const otherChat = await identifyChat(app.env, secondGroup, true);
+  await app.message(person, '/start');
+  await app.message(other, '/start');
+  await app.callback(person, `agh:${chat}`);
+  assert.ok(app.buttons().some(button => button.text === '当前群聊规则'));
+  assert.ok(!app.buttons().some(button => button.text === '全局群聊规则'));
+  await app.callback(other, `grs:${chat}.0.1`);
+  assert.match(app.lastText(), /需要机器人管理员权限/);
+  await app.callback(person, 'limitsset:groupPool.0');
+  await app.callback(person, `grs:${chat}.0.1`);
+  assert.match(app.lastText(), /已对本群生效/);
+  const poolUndo = app.buttons().find(button => button.text === '撤销').callback_data;
+  await app.callback(person, `gri:${chat}.0`);
+  assert.match(app.lastText(), /已开启 · 本群设置[\s\S]*全局　已关闭/);
+  await app.callback(person, `gri:${otherChat}.0`);
+  assert.match(app.lastText(), /已关闭 · 继承全局/);
+  await app.callback(person, `grn:${chat}.3`);
+  await app.message(person, '4');
+  assert.match(app.lastText(), /范围 5–120 分钟/);
+  await app.message(person, '５');
+  await app.callback(person, `gr:${chat}`);
+  assert.ok(app.buttons().some(button => /5 分钟 · 本群设置/.test(button.text)));
+
+  app.env.WORKERS_AI_POOL = '1';
+  app.env.AI = { async run() { return { response: '机器人已根据原文概括出排期、验收方式和后续安排。' }; } };
+  const summarizeHere = target => app.message(other, '/sum', { chat: target,
+    reply_to_message: { text: '这是一条参加讨论后确认的新排期，所有成员将在周五出具报告，等待集中验收。' } });
+  await summarizeHere(group);
+  assert.match(app.lastText(), /机器人已根据原文概括/);
+  await summarizeHere(secondGroup);
+  assert.match(app.lastText(), /全局关闭群聊贡献 API/);
+  await app.callback(person, `az1:${chat}`);
+  await summarizeHere(group);
+  assert.match(app.lastText(), /本群的贡献 API 已关闭/);
+  await app.callback(person, `az0:${chat}`);
+  await app.callback(person, poolUndo);
+  assert.match(app.lastText(), /已撤销/);
+  await summarizeHere(group);
+  assert.match(app.lastText(), /全局关闭群聊贡献 API/);
+  await app.callback(person, `grs:${chat}.0.0`);
+  await app.callback(person, 'limitsset:groupPool.1');
+  await summarizeHere(group);
+  assert.match(app.lastText(), /本群规则关闭了群聊贡献 API/);
+  await app.callback(person, `grr:${chat}.0`);
+  assert.match(app.lastText(), /恢复继承全局设置/);
+  await summarizeHere(group);
+  assert.match(app.lastText(), /机器人已根据原文概括/);
+});
+
+test('non-admin attachment parsing requires a verified join, a density window and a same-group quote', async t => {
+  const app = fixture(t);
+  const botId = app.env.BOT_TOKEN.split(':')[0];
+  const chat = await identifyChat(app.env, group, true);
+  app.status.set(botId, 'member');
+  app.env.WORKERS_AI_POOL = '1';
+  const visionCalls = [];
+  app.env.AI = { async run(_model, payload) {
+    if (payload.messages.some(message => Array.isArray(message.content))) visionCalls.push(payload);
+    return { response: '照片显示了运行期间的额度统计数据和重置时间。' };
+  } };
+  app.files.set('group-quote', Uint8Array.of(255, 216, 255, 219));
+  const count = () => app.calls.filter(call => call.body?.file_id === 'group-quote').length;
+  const quoted = { chat: group, photo: [{ file_id: 'group-quote' }] };
+  const ask = async (reply = quoted) => {
+    await app.message(other, '/sum', { chat: group, reply_to_message: reply });
+    await app.cron(now() + 1000);
+  };
+  const membership = (oldStatus, newStatus, at) => app.update({ my_chat_member: {
+    chat: group, old_chat_member: { status: oldStatus }, new_chat_member: { status: newStatus }, date: Math.floor(at / 1000)
+  } });
+
+  await ask();
+  assert.match(app.lastText(), /缺少本群的管理员身份/);
+  await app.callback(person, `grs:${chat}.6.1`);
+  await ask();
+  assert.match(app.lastText(), /隐私模式已开启/);
+  app.faults.fullGroupRead = true;
+  await ask();
+  assert.match(app.lastText(), /移出再邀请进群/);
+  await membership('left', 'member', now());
+  await ask();
+  assert.match(app.lastText(), /须累计 60 分钟/);
+  assert.equal(count(), 0);
+  assert.equal(visionCalls.length, 0);
+
+  app.database.prepare('UPDATE chats SET full_read_since=? WHERE id=?').run(now() - 61 * 60000, chat);
+  await ask({ ...quoted, has_protected_content: true });
+  assert.match(app.lastText(), /缺少本群的管理员身份/);
+  await ask({ ...quoted, chat: { ...group, id: group.id - 1 } });
+  assert.match(app.lastText(), /缺少本群的管理员身份/);
+  assert.equal(count(), 0);
+  await ask();
+  assert.equal(count(), 1);
+  assert.equal(visionCalls.length, 1);
+  assert.match(app.lastText(), /照片显示/);
+  await app.message(person, '/setup', { chat: group });
+  assert.match(app.lastText(), /都拥有群管理员权限/);
+  await app.callback(person, `grn:${chat}.4`);
+  await app.message(person, '1');
+  app.database.prepare('INSERT INTO chat_events(chat,message,at,chars) VALUES(?,?,?,?), (?,?,?,?)').run(
+    chat, 90, now() - 3000, 20, chat, 91, now() - 2000, 20);
+  await ask();
+  assert.match(app.lastText(), /触发高密度保护/);
+  assert.equal(count(), 1);
+  await membership('member', 'left', now() + 1000);
+  assert.equal(app.row('SELECT full_read_since FROM chats WHERE id=?', chat).full_read_since, null);
 });
 
 test('group image summaries distinguish missing and unverified permissions and accept verified fallback', async t => {

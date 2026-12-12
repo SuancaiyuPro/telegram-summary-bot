@@ -23,6 +23,7 @@ export const policyDefinitions = {
   densityWindow: limit('密度统计时段', '按最近这段时间检查群聊活跃度；定时任务也会检查整期平均密度。', '分钟', 60, 5, 120),
   densityMessages: limit('消息数门槛', '在一个密度统计时段内达到这个条数，就算高密度。', '条', 120, 1, 3000),
   densityChars: limit('文字量门槛', '在一个密度统计时段内达到这个字数，就算高密度。', '字', 12000, 20, 150000),
+  memberQuoteMedia: { ...toggle('非管理员解析引用', '仅限机器人作为普通成员时，通过 /sum 解析 Telegram 提供的本群被引用附件。需关闭机器人的群消息隐私模式并重新邀请进群。'), initial: 0 },
   minText: limit('手动摘要最低字数', '少于这个字数的正文、引文和文件文本不生成摘要。', '字', 20, 0, 1000),
   maxInput: limit('手动摘要资料上限', '较长的网页、文件或正文按前若干字符总结。', '字', 12000, 1000, 24000),
   maxOutput: limit('手动摘要正文上限', '机器人会按此长度截断手动摘要。默认提示词中的长度说明也会对应调整。', '字', 500, 50, 1500),
@@ -54,6 +55,8 @@ export const policyDefinitions = {
 
 export type PolicyKey = keyof typeof policyDefinitions;
 export type BotPolicy = Record<PolicyKey, number>;
+export const groupPolicyKeys = ['groupPool', 'groupMedia', 'densityProtection', 'densityWindow', 'densityMessages', 'densityChars', 'memberQuoteMedia'] as const;
+export type GroupPolicyKey = typeof groupPolicyKeys[number];
 
 const defaults = Object.fromEntries(Object.entries(policyDefinitions).map(([key, item]) => [key, item.initial])) as BotPolicy;
 const scoped = new WeakMap<object, BotPolicy>();
@@ -92,6 +95,20 @@ export async function withPolicy(env) {
 }
 
 export const botPolicy = (env): BotPolicy => scoped.get(env) ?? defaultPolicy(env);
+
+export function isGroupPolicyKey(key: string): key is GroupPolicyKey {
+  return (groupPolicyKeys as readonly string[]).includes(key);
+}
+
+export async function groupPolicy(env, chat: string) {
+  const inherited = botPolicy(env);
+  const overrides: Partial<Record<GroupPolicyKey, number>> = {};
+  const rows = await all(env, 'SELECT key,value FROM group_policy WHERE group_id=? AND value IS NOT NULL', chat);
+  for (const { key, value } of rows) {
+    if (isGroupPolicyKey(key) && validValue(key, value)) overrides[key] = value;
+  }
+  return { inherited, overrides, effective: { ...inherited, ...overrides } };
+}
 
 export function scheduleInterval(value: number, policy: BotPolicy) {
   return Math.max(policy.scheduleMin, Math.min(policy.scheduleMax, value));
