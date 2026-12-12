@@ -2,7 +2,7 @@ import { openSeal, readJson, seal, utf8 } from './security.ts';
 import { all, changed, one, run } from './storage.ts';
 import { summarizeWithWorkersAi } from './workers-ai.ts';
 import { summaryInstruction } from './prompts.ts';
-import { botPolicy } from './policy.ts';
+import { botPolicy, groupPolicy } from './policy.ts';
 import { balancePath, customBaseUrl, modelIdPattern } from './api-endpoints.ts';
 
 type Provider = { label: string; base: string; defaultModel: string; balance?: string };
@@ -145,7 +145,7 @@ const maxOutput = 1800;
 
 export async function summarize(env, options) {
   const { owner, credential, allowPool, chat, text, kind } = options;
-  const config = botPolicy(env);
+  const config = chat ? (await groupPolicy(env, chat)).effective : botPolicy(env);
   const personal = credential === 'auto'
     ? await one(env, 'SELECT * FROM credentials WHERE owner=? ORDER BY preferred DESC, rowid LIMIT 1', owner)
     : credential ? await one(env, 'SELECT * FROM credentials WHERE id=? AND owner=?', credential, owner) : null;

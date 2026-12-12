@@ -1,10 +1,10 @@
 import { openSeal, seal, utf8, id } from './security.ts';
 import { all, changed, chatTag, identifyChat, identityOf, one, run, stmt } from './storage.ts';
-import { adminOf, botAdminStatus, clip, escape, replyOptions, send, size } from './telegram.ts';
+import { adminOf, botAdminStatus, botReadsGroupMessages, clip, escape, replyOptions, send, size } from './telegram.ts';
 import { modelMessage, summarize } from './models.ts';
 import { readMaterial, type Material } from './sources.ts';
 import { finishProcessingNotice, startProcessingNotice } from './processing-notices.ts';
-import { botPolicy, scheduleInterval } from './policy.ts';
+import { botPolicy, groupPolicy, scheduleInterval, type BotPolicy } from './policy.ts';
 
 const minute = 60000;
 const hour = 60 * minute;
@@ -77,8 +77,8 @@ export async function capture(env, message) {
     WHERE excluded.sealed IS NOT NULL AND chat_events.sealed IS NOT NULL`, chat, message.message_id, at, size(text), chat, at, sealed, chat);
 }
 
-export async function dense(env, chat: string, since: number, until: number, supplied = 0) {
-  const config = botPolicy(env);
+export async function dense(env, chat: string, since: number, until: number, supplied = 0, config?: BotPolicy) {
+  config ??= (await groupPolicy(env, chat)).effective;
   if (!config.densityProtection) return false;
   const stats = await one(env, 'SELECT count(*) AS messages,coalesce(sum(chars),0) AS chars FROM chat_events WHERE chat=? AND at>=? AND at<?', chat, since, until);
   const windows = Math.max(1, (until - since) / (config.densityWindow * minute));
@@ -87,26 +87,47 @@ export async function dense(env, chat: string, since: number, until: number, sup
 
 const densityBlock = '本群已触发高密度保护，本次只允许自有 API 总结。';
 
-export async function groupSharingStatus(env, chat: string, to: string, group, supplied = 0, now = Date.now()) {
-  const config = botPolicy(env);
+type SharingCheck = { supplied?: number; now?: number; sameGroupQuote?: boolean; inspect?: boolean };
+
+export async function groupSharingStatus(env, chat: string, to: string, group, {
+  supplied = 0, now = Date.now(), sameGroupQuote = false, inspect = false
+}: SharingCheck = {}) {
+  const { effective: config, overrides } = await groupPolicy(env, chat);
   const active = group.present && !group.blocked;
   const [role, highDensity] = active ? await Promise.all([
     botAdminStatus(env, to),
-    dense(env, chat, now - config.densityWindow * minute, now + 1000, supplied)
+    dense(env, chat, now - config.densityWindow * minute, now + 1000, supplied, config)
   ]) : [null, false] as const;
 
-  let poolBlock = null;
+  const mediaPolicyBlock = config.groupMedia ? null
+    : overrides.groupMedia === 0 ? '本群规则关闭了共享内容解析。' : '管理员已全局关闭群聊共享内容解析。';
+  let poolBlock: string | null = null;
+  let memberMode = false;
   if (group.blocked) poolBlock = '该群已被机器人管理员禁用。';
   else if (!group.present) poolBlock = '机器人当前不在该群。';
   else if (!config.enabled || !config.groupSummary) poolBlock = '群聊手动摘要已暂停。';
-  else if (!config.groupPool) poolBlock = '管理员已全局关闭群聊贡献 API。';
   else if (group.pool_disabled) poolBlock = '本群的贡献 API 已关闭。';
+  else if (!config.groupPool) poolBlock = overrides.groupPool === 0 ? '本群规则关闭了群聊贡献 API。' : '管理员已全局关闭群聊贡献 API。';
   else if (role === 'unverified') poolBlock = '暂时无法向 Telegram 核实机器人管理员身份，请稍后重试。';
-  else if (role === 'member') poolBlock = '机器人缺少本群的管理员身份。';
   else if (highDensity) poolBlock = densityBlock;
+  else if (role !== 'admin') {
+    if (role === 'member' && config.memberQuoteMedia && (sameGroupQuote || inspect)) {
+      if (mediaPolicyBlock) poolBlock = mediaPolicyBlock;
+      else {
+        const fullRead = await botReadsGroupMessages(env);
+        if (fullRead === null) poolBlock = '暂时无法核实 Telegram 的群消息读取权限。';
+        else if (!fullRead) poolBlock = 'Telegram 群消息隐私模式已开启，无法完整统计群聊密度。';
+        else if (!group.full_read_since) poolBlock = '请在关闭 Telegram 群消息隐私模式后，将机器人移出再邀请进群。';
+        else if (group.full_read_since > now - config.densityWindow * minute) poolBlock = `机器人重新入群后须累计 ${config.densityWindow} 分钟的密度统计时段。`;
+        else memberMode = true;
+      }
+    } else {
+      poolBlock = '机器人缺少本群的管理员身份。';
+    }
+  }
 
-  const mediaBlock = poolBlock ?? (config.groupMedia ? null : '管理员已全局关闭群聊共享内容解析。');
-  return { role, highDensity, poolBlock, mediaBlock };
+  const mediaBlock = poolBlock ?? mediaPolicyBlock;
+  return { config, role, highDensity, poolBlock, mediaBlock, memberMode };
 }
 
 export function renderSingle(text: string, maxOutput = 500, foldAfter = 25) {
@@ -133,10 +154,13 @@ export async function manualSummary(env, owner: string, message, source: Materia
   let notes: string[] = [];
   let poolBlock: string | null = null;
   try {
-    const policy = chat ? await one(env, 'SELECT blocked,present,pool_disabled FROM chats WHERE id=?', chat) : null;
+    const policy = chat ? await one(env, 'SELECT blocked,present,pool_disabled,full_read_since FROM chats WHERE id=?', chat) : null;
     if (chat && (!policy?.present || policy.blocked)) return;
     if (config.notice) notice = await startProcessingNotice(env, message).catch(() => null);
-    const sharing = chat ? await groupSharingStatus(env, chat, to, policy, size(source.text), now) : null;
+    const original = message.reply_to_message;
+    const sameGroupQuote = Boolean(source.attachment && source.attachment.kind !== 'text' && !message.external_reply &&
+      original?.chat?.id === message.chat.id && !original.has_protected_content && !original.chat.has_protected_content);
+    const sharing = chat ? await groupSharingStatus(env, chat, to, policy, { supplied: size(source.text), now, sameGroupQuote }) : null;
     poolBlock = sharing ? sharing.poolBlock : config.privatePool ? null : '管理员已关闭私聊使用贡献 API。';
     const material = await readMaterial(env, source, sharing ? sharing.mediaBlock : poolBlock, chat);
     const { text } = material;
@@ -146,7 +170,8 @@ export async function manualSummary(env, owner: string, message, source: Materia
     } else if (size(text) < config.minText && ['文字', '引用片段', '文件'].includes(source.type)) {
       answer = [tooShort, ...notes].join('\n');
     } else {
-      if (chat && !poolBlock && await dense(env, chat, now - config.densityWindow * minute, now + 1000, size(text))) {
+      const groupConfig = sharing?.config ?? config;
+      if (chat && !poolBlock && await dense(env, chat, now - groupConfig.densityWindow * minute, now + 1000, size(text), groupConfig)) {
         poolBlock = densityBlock;
       }
       const allowPool = !poolBlock;
@@ -253,7 +278,9 @@ async function performDue(env, chat: string, now: number) {
     }
     const data = await snapshot(env, job);
     if (data.text) {
-      const highDensity = await dense(env, job.chat, job.window_start, job.next_due, size(data.text)) || await dense(env, job.chat, job.next_due - config.densityWindow * minute, job.next_due);
+      const { effective: rules } = await groupPolicy(env, job.chat);
+      const highDensity = await dense(env, job.chat, job.window_start, job.next_due, size(data.text), rules) ||
+        await dense(env, job.chat, job.next_due - rules.densityWindow * minute, job.next_due, 0, rules);
       const output = await summarize(env, { owner: job.owner, credential: job.credential, allowPool: Boolean(job.use_pool) && !highDensity, chat: job.chat, text: data.text, kind: 'group' });
       const current = await one(env, 'SELECT 1 AS allowed FROM schedules JOIN chats ON chats.id=schedules.chat WHERE chat=? AND lease=? AND active=1 AND blocked=0 AND present=1', job.chat, lease);
       if (current) await send(env, group.id, renderGroup(output, job.window_start, job.next_due, job.zone, data.truncated, config.sectionChars), { parse_mode: 'HTML' });
