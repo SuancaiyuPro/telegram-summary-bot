@@ -1,19 +1,27 @@
 export class TelegramError extends Error {
-  constructor(method, code, retryAfter) {
-    super(`Telegram ${method} (${code})`);
+  constructor(method, code, retryAfter, detail) {
+    super(`Telegram ${method} (${code})${detail ? ": " + detail : ""}`);
     this.code = code;
     this.retryAfter = retryAfter;
   }
 }
 
 export async function telegram(token, method, payload = {}) {
-  const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+  const botToken = token?.trim();
+  if (!/^\d+:[A-Za-z0-9_-]+$/.test(botToken ?? "")) {
+    throw new TelegramError(method, "invalid token format");
+  }
+  const response = await fetch(`https://api.telegram.org/bot${botToken}/${method}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(payload),
     redirect: "error",
     signal: AbortSignal.timeout(15_000),
-  }).catch(() => { throw new TelegramError(method, "network"); });
+  }).catch((error) => {
+    const message = String(error?.message ?? "connection failed");
+    const detail = message.replaceAll(botToken, "[redacted]").replace(/https?:\/\/[^\s"\x27]+/g, "[URL]").slice(0, 160);
+    throw new TelegramError(method, "network", undefined, detail);
+  });
 
   const envelope = await response.json().catch(() => null);
   if (!response.ok || !envelope?.ok) {
