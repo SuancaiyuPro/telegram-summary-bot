@@ -292,6 +292,7 @@ test('production upgrades subscriptions using legacy secrets and preserves pendi
   app.webhook.url = 'https://other.example.test/telegram';
   await app.cron(time);
   assert.ok(!app.calls.some(call => call.method === 'setWebhook'));
+  assert.deepEqual(await (await health()).json(), { ok: true, webhookReady: false, webhookStatus: 'endpoint-mismatch' });
   app.webhook.url = `${app.env.PUBLIC_ORIGIN}/telegram`;
   await app.cron(time + 180000);
   await app.cron(time + 360000);

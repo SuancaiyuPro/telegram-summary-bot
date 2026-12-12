@@ -6,7 +6,7 @@ import { intake } from './intake.ts';
 import { handleInput, menu } from './menu.ts';
 import { screen } from './ui.ts';
 import { runBroadcasts } from './broadcasts.ts';
-import { verifyWebhook, webhookVerified } from './setup-webhook.ts';
+import { verifyWebhook, webhookStatus } from './setup-webhook.ts';
 
 const minute = 60000;
 const day = 24 * 60 * minute;
@@ -140,6 +140,7 @@ async function webhook(request: Request, env, context) {
   if (!env.WEBHOOK_SECRET || !presented || !await equalText(presented, env.WEBHOOK_SECRET)) return new Response(null, { status: 403 });
   const update = await readJson(request, 256_000);
   if (!update || !Number.isSafeInteger(update.update_id)) return new Response(null, { status: 400 });
+  if (env.SYNC_TELEGRAM_WEBHOOK === '1') context.waitUntil(verifyWebhook(env, Date.now()).catch(() => {}));
   const message = update.message ?? update.edited_message;
   const group = groupTypes.has(message?.chat?.type);
   const command = commandOf(env, message?.text);
@@ -181,8 +182,8 @@ export default {
       if (path === '/health' && request.method === 'GET') {
         if (!env.DB || !env.BOT_TOKEN || !env.WEBHOOK_SECRET || !/^[1-9]\d{0,15}$/.test(env.SUPER_ADMIN_ID ?? '') || !env.PUBLIC_ORIGIN) return new Response('unavailable', { status: 503 });
         await Promise.all([one(env, 'SELECT id FROM people LIMIT 1'), tag(env, 'health', 'ready')]);
-        const webhookReady = env.SYNC_TELEGRAM_WEBHOOK === '1' ? await webhookVerified(env) : undefined;
-        return Response.json({ ok: true, webhookReady }, { headers: { 'Cache-Control': 'no-store' } });
+        const webhook = env.SYNC_TELEGRAM_WEBHOOK === '1' ? await webhookStatus(env) : {};
+        return Response.json({ ok: true, ...webhook }, { headers: { 'Cache-Control': 'no-store' } });
       }
       if (path === '/telegram') return await webhook(request, env, context);
       if (['/key', '/key.js', '/key.css'].includes(path)) return await intake(request, env, path);
