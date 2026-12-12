@@ -454,21 +454,34 @@ test('super-admin role changes, group blocks, and undo are permission checked an
   assert.equal(app.row('SELECT blocked FROM chats WHERE id=?', groupKey).blocked, 0);
 });
 
-test('announcements are encrypted, edit in place and remove tracked copies', async t => {
+test('announcements are encrypted and quoted, edit in place, and remove tracked copies', async t => {
   const app = fixture(t);
   const actor = await rememberPerson(app.env, person, true);
   await rememberPerson(app.env, other, true);
-  const notice = '公告密文验收文字。';
-  const broadcast = await createBroadcast(app.env, actor, 'people', notice);
+  await identifyChat(app.env, group, true);
+  const notice = '📢 公告密文验收文字 <草稿> & 范围。';
+  const broadcast = await createBroadcast(app.env, actor, 'all', notice);
   assert.ok(!JSON.stringify(app.row('SELECT * FROM broadcasts')).includes(notice));
   await runBroadcasts(app.env, now());
-  assert.equal(app.row("SELECT count(*) AS count FROM deliveries WHERE state='sent'").count, 2);
-  assert.ok(await reviseBroadcast(app.env, actor, broadcast, 0, '公告内容更新。'));
+  assert.equal(app.row("SELECT count(*) AS count FROM deliveries WHERE state='sent'").count, 3);
+  const messages = app.calls.filter(call => call.method === 'sendMessage' && call.body.text === notice);
+  assert.equal(messages.length, 3);
+  assert.ok(messages.some(call => call.body.chat_id === String(group.id)));
+  for (const sent of messages) assert.deepEqual(sent.body.entities, [{ type: 'blockquote', offset: 0, length: notice.length }]);
+
+  const revised = '📢 这是修改后的公告内容，正文超过二十五个字，管理员确认会在下周进行维护。\n请提前保存重要资料。';
+  assert.ok(await reviseBroadcast(app.env, actor, broadcast, 0, revised));
   await runBroadcasts(app.env, now());
-  assert.equal(app.calls.filter(call => call.method === 'editMessageText').length, 2);
+  const edits = app.calls.filter(call => call.method === 'editMessageText');
+  assert.equal(edits.length, 3);
+  for (const edited of edits) {
+    assert.equal(edited.body.text, revised);
+    assert.deepEqual(edited.body.entities, [{ type: 'expandable_blockquote', offset: 0, length: revised.length }]);
+    assert.ok(messages.some(sent => sent.body.chat_id === edited.body.chat_id && sent.responseMessageId === edited.body.message_id));
+  }
   assert.ok(await cancelBroadcast(app.env, actor, broadcast));
   await runBroadcasts(app.env, now());
-  assert.equal(app.row("SELECT count(*) AS count FROM deliveries WHERE state='removed'").count, 2);
+  assert.equal(app.row("SELECT count(*) AS count FROM deliveries WHERE state='removed'").count, 3);
 });
 
 test('local daily scheduling handles timezone and daylight-saving transitions', () => {

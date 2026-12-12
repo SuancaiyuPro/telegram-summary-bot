@@ -157,7 +157,7 @@ export async function adminMenu(context, action: string, value: string) {
   const config = botPolicy(env);
   if (action === 'at' && ['people', 'chats', 'all'].includes(value)) {
     if (!config.enabled || !config.announcements) return screen(context, '全局开关已暂停公告发送。', [], 'an');
-    return prompt(context, 'announce', { target: value }, `发送公告文字，最多 ${config.announcementChars} 字符。提交后开始发送。`, 'an');
+    return prompt(context, 'announce', { target: value }, `发送公告正文，最多 ${config.announcementChars} 字符。提交后以引用样式发送。`, 'an');
   }
   if (action === 'bu') {
     const cancelled = await cancelBroadcast(env, actor, value);
