@@ -1,0 +1,271 @@
+import { createHmac, randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import worker from '../src/worker.ts';
+import { id, openSeal, seal, tag } from '../src/security.ts';
+import { chatTag, identifyChat, rememberPerson } from '../src/storage.ts';
+import { budgetWindow, reserve } from '../src/models.ts';
+import { configure, dense, nextDue, renderSingle } from '../src/summaries.ts';
+import { cancelBroadcast, createBroadcast, reviseBroadcast, runBroadcasts } from '../src/broadcasts.ts';
+
+const migration = readFileSync(new URL('../migrations/0001_initial.sql', import.meta.url), 'utf8');
+const person = { id: 4100000001, first_name: 'Check user', username: 'test_integration_user' };
+const other = { id: 4100000002, first_name: 'Other', username: 'test_other_user' };
+const group = { id: -1004100000003, type: 'supergroup', title: 'Test group identity' };
+const fakeKey = 'sk-proj-test_canary_credential_1234567890';
+const now = () => Date.now();
+
+function fixture(t) {
+  const database = new DatabaseSync(':memory:');
+  database.exec(migration);
+  t.after(() => database.close());
+  const env = {
+    BOT_TOKEN: '5666666666:local_test_token', WEBHOOK_SECRET: 'local_test_webhook_secret_12345678', BOT_USERNAME: 'SummaryRobot_bot',
+    PUBLIC_ORIGIN: 'https://worker.example.test', SUPER_ADMIN_ID: String(person.id),
+    DATA_KEYS: JSON.stringify({ v1: randomBytes(32).toString('base64'), v2: randomBytes(32).toString('base64') }),
+    DATA_KEY_VERSION: 'v1', LOOKUP_KEY: randomBytes(32).toString('base64'),
+    DB: {
+      prepare(sql) {
+        return { bind(...args) {
+          return {
+            first: async () => database.prepare(sql).get(...args) ?? null,
+            all: async () => ({ results: database.prepare(sql).all(...args) }),
+            run: async () => ({ meta: database.prepare(sql).run(...args) })
+          };
+        } };
+      },
+      async batch(statements) {
+        database.exec('BEGIN');
+        try {
+          // Start each SQLite statement synchronously, as D1 does inside a batch.
+          const results = await Promise.all(statements.map(statement => statement.run()));
+          database.exec('COMMIT');
+          return results;
+        } catch (error) {
+          database.exec('ROLLBACK');
+          throw error;
+        }
+      }
+    }
+  };
+  let counter = 1;
+  let outgoing = 900;
+  const calls = [];
+  const status = new Map();
+  const original = globalThis.fetch;
+  t.after(() => { globalThis.fetch = original; });
+  globalThis.fetch = async (url, options) => {
+    const parsed = new URL(url);
+    const method = parsed.pathname.split('/').at(-1);
+    const body = options.body && JSON.parse(options.body);
+    calls.push({ host: parsed.hostname, method, body, authorization: options.headers.Authorization });
+    if (parsed.hostname !== 'api.telegram.org') {
+      if (method === 'balance') return Response.json({ balance_infos: [{ currency: 'CNY', total_balance: '12.30' }] });
+      return Response.json({ choices: [{ message: { content: body.messages[0].content.includes('时间戳')
+        ? '{"topics":"方向","resources":"链接","technical":"架构","misc":"信息","timeline":"上午部署"}'
+        : '这是一段超过二十五个字的测试摘要，用于验证机器人能够创建折叠引用。' } }], usage: { total_tokens: 7 } });
+    }
+    if (method === 'getChatMember') return Response.json({ ok: true, result: { status: status.get(String(body.user_id)) ?? 'administrator' } });
+    if (method === 'getChatAdministrators') return Response.json({ ok: true, result: [{ user: person }, { user: other }] });
+    return Response.json({ ok: true, result: { message_id: ++outgoing } });
+  };
+
+  async function update(fields, options = {}) {
+    const jobs = [];
+    const request = new Request(`${env.PUBLIC_ORIGIN}/telegram`, {
+      method: 'POST', headers: { 'X-Telegram-Bot-Api-Secret-Token': options.invalid ? 'wrong' : env.WEBHOOK_SECRET },
+      body: JSON.stringify({ update_id: counter++, ...fields })
+    });
+    const response = await worker.fetch(request, env, { waitUntil: promise => jobs.push(promise) });
+    await Promise.all(jobs);
+    return response;
+  }
+  const privateChat = who => ({ id: who.id, type: 'private' });
+  const message = (who, text, options = {}) => update({ message: { date: Math.floor(now() / 1000), message_id: counter, chat: privateChat(who), from: who, text, ...options } });
+  const callback = (who, data) => update({ callback_query: { id: `cb${counter}`, from: who, message: { message_id: 700, chat: privateChat(who) }, data } });
+  const cron = async time => {
+    const jobs = [];
+    worker.scheduled({ scheduledTime: time }, env, { waitUntil: promise => jobs.push(promise) });
+    await Promise.all(jobs);
+  };
+  const lastText = () => calls.filter(call => ['sendMessage', 'editMessageText'].includes(call.method)).at(-1)?.body.text;
+  const row = (sql, ...args) => database.prepare(sql).get(...args);
+  async function form(who, token, key = fakeKey, extra = {}) {
+    const data = { token, initData: initData(env.BOT_TOKEN, who), key, provider: 'deepseek', label: 'Test summary key', model: '', ...extra };
+    return worker.fetch(new Request(`${env.PUBLIC_ORIGIN}/key`, { method: 'POST', headers: { Origin: env.PUBLIC_ORIGIN, 'Content-Type': 'application/json' }, body: JSON.stringify(data) }), env, {});
+  }
+  return { database, env, calls, status, update, message, callback, cron, row, lastText, form };
+}
+
+function initData(token, user, time = Math.floor(now() / 1000)) {
+  const values = { auth_date: String(time), user: JSON.stringify(user), query_id: 'testing-query' };
+  const canonical = Object.entries(values).sort(([a], [b]) => a.localeCompare(b)).map(([name, value]) => `${name}=${value}`).join('\n');
+  const secret = createHmac('sha256', 'WebAppData').update(token).digest();
+  const hash = createHmac('sha256', secret).update(canonical).digest('hex');
+  return new URLSearchParams({ ...values, hash }).toString();
+}
+
+async function addKey(app, who, key = fakeKey) {
+  await app.message(who, '/start');
+  await app.callback(who, 'add');
+  const ui = app.calls.filter(call => call.body?.reply_markup).at(-1).body.reply_markup.inline_keyboard;
+  const token = new URL(ui[0][0].web_app.url).searchParams.get('s');
+  const response = await app.form(who, token, key);
+  assert.equal(response.status, 201);
+  return token;
+}
+
+test('stores ciphertext with independent nonces and authenticates record purpose and version', async t => {
+  const { env } = fixture(t);
+  const sealed = await seal(env, 'credential', 'abc', { key: fakeKey });
+  const second = await seal(env, 'credential', 'abc', { key: fakeKey });
+  assert.ok(!sealed.includes(fakeKey));
+  assert.notEqual(sealed, second);
+  await assert.rejects(openSeal(env, 'credential', 'other', sealed));
+  await assert.rejects(openSeal(env, 'other', 'abc', sealed));
+  const rotated = { ...env, DATA_KEY_VERSION: 'v2' };
+  assert.equal((await openSeal(rotated, 'credential', 'abc', sealed)).key, fakeKey);
+  assert.ok((await seal(rotated, 'credential', 'abc', { key: fakeKey })).startsWith('v2.'));
+});
+
+test('enforces webhook authentication, verifies Mini App data and consumes form once', async t => {
+  const app = fixture(t);
+  assert.equal((await app.update({ message: { chat: { id: person.id, type: 'private' }, from: person, text: '/start' } }, { invalid: true })).status, 403);
+  assert.equal(app.row('SELECT count(*) AS count FROM people').count, 0);
+  await app.message(person, '/start');
+  await app.callback(person, 'add');
+  const keyboard = app.calls.at(-1).body.reply_markup.inline_keyboard;
+  const token = new URL(keyboard[0][0].web_app.url).searchParams.get('s');
+  const forged = initData(app.env.BOT_TOKEN, person).replace(/hash=.*/, 'hash=' + '0'.repeat(64));
+  assert.equal((await app.form(person, token, fakeKey, { initData: forged })).status, 403);
+  assert.equal((await app.form(person, token, fakeKey, { initData: initData(app.env.BOT_TOKEN, person, 1) })).status, 403);
+  assert.equal((await app.form(other, token)).status, 409);
+  assert.equal((await app.form(person, token)).status, 201);
+  assert.equal((await app.form(person, token)).status, 409);
+  assert.equal(app.row('SELECT count(*) AS count FROM credentials').count, 1);
+  assert.ok(!JSON.stringify(app.row('SELECT * FROM people')).includes(person.username));
+  assert.ok(!JSON.stringify(app.row('SELECT * FROM credentials')).includes(fakeKey));
+  assert.ok(!JSON.stringify(app.calls).includes(fakeKey));
+  const unauthorizedOrigin = await worker.fetch(new Request(`${app.env.PUBLIC_ORIGIN}/key`, { method: 'POST', headers: { Origin: 'https://wrong.example.test', 'Content-Type': 'application/json' }, body: '{}' }), app.env, {});
+  assert.equal(unauthorizedOrigin.status, 403);
+});
+
+test('summarizes selected quote, rejects fewer than 20 chars and safely formats long results', async t => {
+  const app = fixture(t);
+  await addKey(app, person);
+  await app.message(person, '/sum', { reply_to_message: { text: '甲'.repeat(32) }, quote: { text: '乙'.repeat(19) } });
+  assert.match(app.lastText(), /不足 20/);
+  const supplied = '测试引用内容'.repeat(4);
+  await app.message(person, '/sum', { reply_to_message: { text: '甲'.repeat(32) }, quote: { text: supplied } });
+  const request = app.calls.filter(call => call.method === 'completions').at(-1);
+  assert.equal(request.authorization, `Bearer ${fakeKey}`);
+  assert.equal(request.body.messages[1].content, supplied);
+  assert.match(app.lastText(), /<blockquote expandable>/);
+  assert.ok(!JSON.stringify(app.row('SELECT * FROM inbox ORDER BY id DESC')).includes(supplied));
+  assert.equal(renderSingle('<a>&'), '&lt;a&gt;&amp;');
+  assert.ok(!JSON.stringify(app.calls.filter(call => call.host === 'api.telegram.org')).includes(fakeKey));
+});
+
+test('contribution reserves atomically, enforces owner-selected windows and stops on pause', async t => {
+  const app = fixture(t);
+  await addKey(app, person);
+  const owner = await tag(app.env, 'person', person.id);
+  app.database.prepare("UPDATE credentials SET sharing=1,cap=2 WHERE owner=?").run(owner);
+  const row = app.row('SELECT * FROM credentials WHERE owner=?', owner);
+  const time = Date.parse('2026-12-12T15:59:00Z');
+  assert.equal(budgetWindow(row, time).expires, Date.parse('2026-12-12T16:00:00Z'));
+  const attempts = await Promise.all(Array.from({ length: 6 }, () => reserve(app.env, row, 1, time)));
+  assert.equal(attempts.filter(Boolean).length, 2);
+  assert.ok(await reserve(app.env, row, 1, time + 60001));
+  assert.equal(budgetWindow({ ...row, anchor: time, reset_hours: 6 }, time + 1).expires, time + 6 * 3600000);
+  await app.callback(person, `stop:${row.id}`);
+  assert.equal(await reserve(app.env, row, 1, time + 60001), null);
+});
+
+test('setup and scheduled jobs enforce group authorization, encrypted capture and high density', async t => {
+  const app = fixture(t);
+  await addKey(app, person);
+  await app.message(other, '/start');
+  await app.message(person, '/setup@SummaryRobot_bot', { chat: group });
+  const chat = await chatTag(app.env, group.id);
+  const owner = await tag(app.env, 'person', other.id);
+  const contributor = app.row('SELECT * FROM credentials');
+  app.database.prepare('UPDATE credentials SET sharing=1').run();
+  await configure(app.env, chat, owner, { active: 1, use_pool: 1 });
+  const text = '仅在群聊内可见的验证消息，供定时总结做完整链路测试。';
+  await app.message(other, text, { chat: group });
+  assert.equal(app.row('SELECT count(*) AS count FROM managed_chats').count, 2);
+  const entry = app.row('SELECT * FROM chat_events');
+  assert.ok(entry.sealed);
+  assert.ok(!JSON.stringify(entry).includes(text));
+  assert.equal(await openSeal(app.env, 'group-message', `${chat}:${entry.message}`, entry.sealed), text);
+  app.env.POOL_MAX_MESSAGES_PER_HOUR = '1';
+  const due = entry.at + 1000;
+  app.database.prepare('UPDATE schedules SET next_due=?').run(due);
+  assert.ok(await dense(app.env, chat, entry.at - 1000, due));
+  await app.cron(due);
+  assert.ok(!app.calls.some(call => call.method === 'completions'));
+  assert.match(app.lastText(), /自己的 API Key/);
+  assert.equal(app.row('SELECT sealed FROM chat_events').sealed, null);
+  const actor = await tag(app.env, 'person', person.id);
+  await configure(app.env, chat, actor, { active: 1, credential: contributor.id });
+  const date = Math.floor(now() / 1000) + 4;
+  await app.message(person, text, { chat: group, date });
+  const next = date * 1000 + 1000;
+  app.database.prepare('UPDATE schedules SET next_due=?').run(next);
+  await app.cron(next);
+  assert.match(app.lastText(), /<b>时间线<\/b>/);
+  app.status.set(String(person.id), 'member');
+  await app.callback(person, `g:${chat}`);
+  assert.match(app.lastText(), /管理员权限/);
+});
+
+test('super-admin role changes, group blocks, and undo are permission checked and idempotent', async t => {
+  const app = fixture(t);
+  await app.message(person, '/start');
+  await app.message(other, '/start');
+  await app.callback(other, 'ad');
+  assert.match(app.lastText(), /需要机器人管理员权限/);
+  await app.callback(person, 'as');
+  await app.message(person, '@test_other_user');
+  const otherTag = await tag(app.env, 'person', other.id);
+  await app.callback(person, `ava:${otherTag.slice(0, 48)}`);
+  assert.equal(app.row('SELECT admin FROM people WHERE id=?', otherTag).admin, 1);
+  await app.callback(person, `ava:${otherTag.slice(0, 48)}`);
+  assert.equal(app.row('SELECT admin FROM people WHERE id=?', otherTag).admin, 1);
+  const groupKey = await identifyChat(app.env, group, true);
+  await app.callback(other, `ab1:${groupKey}`);
+  assert.equal(app.row('SELECT blocked FROM chats WHERE id=?', groupKey).blocked, 1);
+  const change = app.row("SELECT id FROM changes WHERE kind='group'");
+  assert.ok(change);
+  await app.callback(other, `au:${change.id}`);
+  assert.equal(app.row('SELECT blocked FROM chats WHERE id=?', groupKey).blocked, 0);
+  await app.callback(other, `au:${change.id}`);
+  assert.equal(app.row('SELECT blocked FROM chats WHERE id=?', groupKey).blocked, 0);
+});
+
+test('announcements are encrypted, edit in place and remove tracked copies', async t => {
+  const app = fixture(t);
+  const actor = await rememberPerson(app.env, person, true);
+  await rememberPerson(app.env, other, true);
+  const notice = '公告密文验收文字。';
+  const broadcast = await createBroadcast(app.env, actor, 'people', notice);
+  assert.ok(!JSON.stringify(app.row('SELECT * FROM broadcasts')).includes(notice));
+  await runBroadcasts(app.env, now());
+  assert.equal(app.row("SELECT count(*) AS count FROM deliveries WHERE state='sent'").count, 2);
+  assert.ok(await reviseBroadcast(app.env, actor, broadcast, 0, '公告内容更新。'));
+  await runBroadcasts(app.env, now());
+  assert.equal(app.calls.filter(call => call.method === 'editMessageText').length, 2);
+  assert.ok(await cancelBroadcast(app.env, actor, broadcast));
+  await runBroadcasts(app.env, now());
+  assert.equal(app.row("SELECT count(*) AS count FROM deliveries WHERE state='removed'").count, 2);
+});
+
+test('local daily scheduling handles timezone and daylight-saving transitions', () => {
+  const stamp = value => Date.parse(value);
+  assert.equal(nextDue('daily', '08:30', 'Asia/Shanghai', stamp('2026-12-12T00:00:00Z')), stamp('2026-12-12T00:30:00Z'));
+  assert.equal(nextDue('daily', '02:30', 'America/New_York', stamp('2026-03-08T05:00:00Z')), stamp('2026-03-08T07:00:00Z'));
+  assert.equal(nextDue('daily', '01:30', 'America/New_York', stamp('2026-11-01T05:31:00Z')), stamp('2026-11-02T06:30:00Z'));
+});
