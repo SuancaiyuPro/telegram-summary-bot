@@ -104,6 +104,25 @@ function idAllowed(list, id) {
   return !list?.trim() || list.split(",").some((entry) => entry.trim() === String(id));
 }
 
+function quoteEntities(quote, original) {
+  const entities = quote.entities ?? [];
+  const originalText = original?.text ?? original?.caption;
+  if (!originalText) return entities;
+
+  let start = quote.position;
+  if (!Number.isSafeInteger(start) || originalText.slice(start, start + quote.text.length) !== quote.text) {
+    start = originalText.indexOf(quote.text);
+    if (start < 0 || start !== originalText.lastIndexOf(quote.text)) return entities;
+  }
+
+  const originalEntities = original.text == null ? original.caption_entities : original.entities;
+  const end = start + quote.text.length;
+  return entities.concat((originalEntities ?? [])
+    .filter((entity) => (entity.type === "text_link" || entity.type === "url") &&
+      entity.offset >= start && entity.offset + entity.length <= end)
+    .map((entity) => ({ ...entity, offset: entity.offset - start })));
+}
+
 export function makeJob(update, env) {
   const message = update.message;
   if (!message?.chat || message.from?.is_bot || !Number.isSafeInteger(update.update_id)) return null;
@@ -134,8 +153,8 @@ export function makeJob(update, env) {
   }
 
   if (!forward && message.quote?.text?.trim()) {
-    const { text, entities } = message.quote;
-    const article = articleReference(text, entities);
+    const { text } = message.quote;
+    const article = articleReference(text, quoteEntities(message.quote, message.reply_to_message));
     const source = { text: text.trim(), type: "引用片段" };
     if (article?.only) source.article = article;
     return { ...job, source };

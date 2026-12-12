@@ -67,6 +67,23 @@ test("a forwarded Source link preserves the original UTF-16 offsets", () => {
   assert.deepEqual(job.source.article, { url: "https://example.com/article", only: true });
 });
 
+test("a selected Source quote keeps its link without using links outside the selection", () => {
+  const selected = "标题\n\n▎Source";
+  const original = "📝 详情另见说明。\n\n" + selected;
+  const job = makeJob(update({
+    text: "/summary",
+    quote: { text: selected, position: original.indexOf(selected) },
+    reply_to_message: {
+      text: original,
+      entities: [
+        { type: "text_link", offset: original.indexOf("说明"), length: 2, url: "https://example.com/other" },
+        { type: "text_link", offset: original.indexOf("Source"), length: 6, url: "https://example.com/article" },
+      ],
+    },
+  }), config);
+  assert.deepEqual(job.source.article, { url: "https://example.com/article", only: true });
+});
+
 test("a bare URL or Source-only title is never treated as an article body", async (t) => {
   const read = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 403 }));
   const text = "标题\n\n▎Source";
