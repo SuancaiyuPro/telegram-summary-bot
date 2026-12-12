@@ -1,6 +1,19 @@
 # Telegram AI 总结机器人
 
-`@SummaryRobot_bot` 的 TypeScript Worker。使用 `/menu` 打开私聊菜单，回复消息发送 `/sum`。选中 Telegram 引文时优先总结引文。首版处理文字、转发文字和附件附言。
+`@SummaryRobot_bot` 的 TypeScript Worker。使用 `/menu` 打开私聊菜单，回复消息发送 `/sum`。选中 Telegram 引文时仅处理所选片段。也可以直接在私聊发送文字、链接或附件，或转发给机器人。
+
+| 消息 | 摘要依据 |
+| --- | --- |
+| 正文、转发、所选引文 | Telegram 提供的正文或所选片段 |
+| 网页及 Telegraph | 读取明确提供的公开原文链接和正文，包括「Source」「原文」锚文字或按钮。跳转逐一检查，支持可直接读取的 HTTPS 网页 |
+| 图片、截图、静态贴纸 | Workers AI 识别可见文字和画面，结合附言 |
+| 语音、音频 | Whisper 转写后进入摘要，单条音频最长 10 分钟 |
+| PDF、DOCX、XLSX、XLS、ODT、ODS | Cloudflare 提取文档或表格可读文本 |
+| TXT、MD、LOG、JSON、CSV、TSV | 直接读取可解码的纯文本 |
+| 投票、清单 | 投票题目、选项和可见票数，或清单任务与完成状态 |
+| 视频、圆形视频、动图、动态贴纸 | Telegram 提供的封面或缩略图，加上附言或附带表情 |
+
+网页和附件会进入后台队列，通常从下一次分钟任务开始处理。图片最多 4 MiB，其他支持的附件最多 10 MiB，单次提取文字最多 12,000 字符。大流量群与关闭贡献 API 的群保留自用 API 规则，依赖共享模型解析的附件会退回已有附言。群定时总结使用已经采集的正文和附言。
 
 生产部署后会更新 Telegram 快捷命令。私聊显示 `/menu`、`/sum`、`/start`、`/cancel`，群成员显示 `/sum`，群管理员同时显示 `/setup`。健康端点的 `telegramCommandsReady` 表示已从 Telegram 读回确认。
 

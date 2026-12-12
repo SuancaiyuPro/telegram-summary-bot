@@ -11,6 +11,8 @@ import { estimateWorkersAi, summarizeWithWorkersAi } from '../src/workers-ai.ts'
 import { configure, dense, nextDue, renderSingle } from '../src/summaries.ts';
 import { cancelBroadcast, createBroadcast, reviseBroadcast, runBroadcasts } from '../src/broadcasts.ts';
 import { defaultSummaryPrompt } from '../src/prompts.ts';
+import { publicArticleUrl, readArticle } from '../src/articles.ts';
+import { summarySource } from '../src/sources.ts';
 
 const migration = ['0001_initial.sql', '0002_webhook_registration.sql', '0003_workers_ai_pool.sql', '0004_summary_prompts.sql'].map(name => readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8')).join('\n');
 const person = { id: 4100000001, first_name: 'Check user', username: 'test_integration_user' };
@@ -56,6 +58,8 @@ function fixture(t) {
   let outgoing = 900;
   const calls = [];
   const status = new Map();
+  const files = new Map();
+  const pages = new Map();
   const webhook = { url: `${env.PUBLIC_ORIGIN}/telegram`, allowed_updates: ['message'], max_connections: 40 };
   const commandLists = new Map();
   let menuButton = { type: 'default' };
@@ -65,7 +69,11 @@ function fixture(t) {
     const parsed = new URL(url);
     const method = parsed.pathname.split('/').at(-1);
     const body = options.body && JSON.parse(options.body);
-    calls.push({ host: parsed.hostname, method, body, authorization: options.headers.Authorization });
+    calls.push({ host: parsed.hostname, method, body, authorization: options.headers?.Authorization });
+    if (pages.has(parsed.href)) {
+      const { text, headers, status } = pages.get(parsed.href);
+      return new Response(text ?? null, { headers, status });
+    }
     if (parsed.hostname !== 'api.telegram.org') {
       if (method === 'balance') return Response.json({ balance_infos: [{ currency: 'CNY', total_balance: '12.30' }] });
       return Response.json({ choices: [{ message: { content: body.messages[0].content.includes('时间戳')
@@ -73,6 +81,11 @@ function fixture(t) {
         : '这是一段超过二十五个字的测试摘要，用于验证机器人能够创建折叠引用。' } }], usage: { total_tokens: 7 } });
     }
     if (method === 'getChatMember') return Response.json({ ok: true, result: { status: status.get(String(body.user_id)) ?? 'administrator' } });
+    if (method === 'getFile') {
+      const entry = files.get(body.file_id);
+      return entry ? Response.json({ ok: true, result: { file_path: `stored/${body.file_id}`, file_size: entry.length } }) : Response.json({ ok: false, error_code: 400 });
+    }
+    if (parsed.pathname.startsWith('/file/') && files.has(method)) return new Response(files.get(method));
     if (method === 'getChatAdministrators') return Response.json({ ok: true, result: [{ user: person }, { user: other }] });
     if (method === 'getWebhookInfo') return Response.json({ ok: true, result: webhook });
     if (method === 'getMe') return Response.json({ ok: true, result: { username: env.BOT_USERNAME } });
@@ -117,7 +130,7 @@ function fixture(t) {
     const data = { token, initData: initData(env.BOT_TOKEN, who), key, provider: 'deepseek', label: 'Test summary key', model: '', ...extra };
     return worker.fetch(new Request(`${env.PUBLIC_ORIGIN}/key`, { method: 'POST', headers: { Origin: env.PUBLIC_ORIGIN, 'Content-Type': 'application/json' }, body: JSON.stringify(data) }), env, {});
   }
-  return { database, env, calls, status, webhook, update, message, callback, cron, row, lastText, form };
+  return { database, env, calls, status, webhook, files, pages, update, message, callback, cron, row, lastText, form };
 }
 
 function initData(token, user, time = Math.floor(now() / 1000)) {
@@ -430,4 +443,101 @@ test('personal prompts are sealed and reset independently while the source polic
   assert.match(app.lastText(), /已恢复默认/);
   assert.equal(app.row('SELECT count(*) AS count FROM summary_prompts').count, 0);
   assert.equal(renderSingle('甲'.repeat(510)), `<blockquote expandable>${'甲'.repeat(500)}</blockquote>`);
+});
+
+test('selected Source links read only the selected article and reject private destinations', async t => {
+  const app = fixture(t);
+  await addKey(app, person);
+  const original = '不应出现在摘要里的首段。Source 另外一段说明 https://elsewhere.example/other';
+  const article = 'https://telegra.ph/Test-Article-12-12';
+  const visible = '公开网页正文只包含用于测试的时间和具体决定。接下来安排下周完成验收。';
+  app.pages.set(article, { text: visible, headers: { 'Content-Type': 'text/plain' } });
+  await app.message(person, '/sum', { quote: { text: 'Source', position: original.indexOf('Source') }, reply_to_message: {
+    text: original, entities: [{ type: 'text_link', offset: original.indexOf('Source'), length: 6, url: article }]
+  } });
+  assert.equal(app.row('SELECT state FROM inbox ORDER BY id DESC').state, 'deferred');
+  assert.equal(app.calls.some(call => call.host === 'telegra.ph'), false);
+  await app.cron(now() + 1000);
+  const sent = app.calls.filter(call => call.method === 'completions').at(-1).body.messages[1].content;
+  assert.ok(sent.includes(visible) && !sent.includes('首段') && !sent.includes('elsewhere'));
+  assert.equal(app.row('SELECT sealed FROM inbox ORDER BY id DESC').sealed, null);
+  for (const link of ['https://127.0.0.1/a', 'https://[::1]/', 'https://foo.internal/', 'https://user:pw@example.org/', 'https://example.org:8000/']) assert.equal(publicArticleUrl(link), null);
+  app.pages.set('https://redirect.example/post', { status: 302, headers: { Location: 'https://127.0.0.1/private' } });
+  assert.equal(await readArticle('https://redirect.example/post'), '');
+  assert.equal(app.calls.some(call => call.host === '127.0.0.1'), false);
+});
+
+test('rich message sources select preview images only and preserve visible vote and task data', () => {
+  const original = { file_id: 'whole-video' };
+  for (const kind of ['animation', 'video', 'video_note', 'live_photo']) {
+    const source = summarySource({ [kind]: { ...original, thumbnail: { file_id: 'thumb' } }, caption: 'https://example.org/caption' }, true);
+    assert.equal(source.attachment.id, 'thumb');
+    assert.equal(source.article, undefined);
+  }
+  for (const mode of ['is_animated', 'is_video']) {
+    const animated = summarySource({ sticker: { file_id: 'whole-animation', [mode]: true, thumbnail: { file_id: 'sticker-preview' } } }, true);
+    assert.equal(animated.attachment.id, 'sticker-preview');
+  }
+  assert.equal(summarySource({ sticker: { file_id: 'static-sticker' } }, true).attachment.mime, 'image/webp');
+  const poll = summarySource({ poll: { question: '时间？', options: [{ text: '今天', voter_count: 0 }, { text: '明天' }], total_voter_count: 0 } }, true);
+  assert.match(poll.text, /今天（0 票）\n明天\n总投票人数：0/);
+  const checklist = summarySource({ checklist: { title: '任务', tasks: [{ text: '检查', completion_date: 1750000000 }, { text: '上线' }] } }, true);
+  assert.match(checklist.text, /已完成 · 检查\n待完成 · 上线/);
+});
+
+test('forwards supported files and sends captions, document text, image observations and Whisper transcripts to summary', async t => {
+  const app = fixture(t);
+  await addKey(app, person);
+  const converted = [];
+  const ai = [];
+  app.env.WORKERS_AI_POOL = '1';
+  app.env.AI = {
+    async run(model, payload) {
+      ai.push({ model, payload });
+      if (model.includes('whisper')) return { text: '语音转写文本中提到项目的演示和上线时间。' };
+      return { choices: [{ message: { content: '缩略图里可辨认的文字和画面符合项目发布活动。' } }] };
+    },
+    async toMarkdown(input) {
+      converted.push(input[0].name);
+      return [{ format: 'markdown', data: '这份可转换文档记录了项目的实际交付方式和验收时间。' }];
+    }
+  };
+  const commands = () => app.calls.filter(call => call.method === 'completions').at(-1)?.body.messages[1].content;
+  const forward = { type: 'hidden_user', sender_user_name: 'test' };
+  const bytes = Buffer.from('附件纯文本列出了发布窗口以及明确的负责人和验收步骤。');
+  for (const extension of ['pdf', 'docx', 'xlsx', 'xls', 'odt', 'ods', 'txt', 'md', 'log', 'json', 'csv', 'tsv']) {
+    const name = `fixture.${extension}`;
+    app.files.set(name, bytes);
+    await app.message(person, undefined, { forward_origin: forward, document: { file_id: name, file_name: name }, caption: '附件附言' });
+    await app.cron(now() + 1000);
+    assert.match(commands(), /附件附言/);
+    assert.match(commands(), /实际交付方式|负责人和验收步骤/);
+  }
+  assert.deepEqual(converted, ['document.pdf', 'document.docx', 'document.xlsx', 'document.xls', 'document.odt', 'document.ods']);
+  app.files.set('voice', bytes);
+  await app.message(person, undefined, { voice: { file_id: 'voice', duration: 30 } });
+  await app.cron(now() + 1000);
+  assert.match(ai.at(-1).model, /whisper/);
+  assert.match(commands(), /语音转写文本/);
+  app.files.set('thumbnail', bytes);
+  await app.message(person, undefined, { video: { thumbnail: { file_id: 'thumbnail' }, file_id: 'whole-video' }, caption: '相关画面见视频封面' });
+  await app.cron(now() + 1000);
+  assert.match(commands(), /相关画面见视频封面[\s\S]*缩略图里可辨认/);
+  assert.match(ai.at(-1).payload.messages[1].content[0].image_url.url, /^data:image\/jpeg;base64,/);
+  assert.ok(!app.calls.some(call => call.body?.file_id === 'whole-video'));
+  assert.match(app.lastText(), /仅根据封面或缩略图及附言/);
+});
+
+test('group share bans preserve captions without downloading or calling shared media AI', async t => {
+  const app = fixture(t);
+  await addKey(app, person);
+  const chat = await identifyChat(app.env, group, true);
+  app.database.prepare('UPDATE chats SET pool_disabled=1 WHERE id=?').run(chat);
+  app.env.WORKERS_AI_POOL = '1';
+  app.env.AI = { async run() { throw new Error('must_not_call'); } };
+  await app.message(person, '/sum', { chat: group, reply_to_message: { photo: [{ file_id: 'private-image' }], caption: '仅使用附言总结，活动安排在明天，会上确认发布和回滚方案。' } });
+  await app.cron(now() + 1000);
+  assert.ok(!app.calls.some(call => call.body?.file_id === 'private-image'));
+  assert.match(app.calls.find(call => call.method === 'completions').body.messages[1].content, /活动安排在明天/);
+  assert.match(app.lastText(), /共享内容解析/);
 });

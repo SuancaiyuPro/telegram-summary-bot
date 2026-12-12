@@ -205,10 +205,10 @@ export async function menu(context, data: string) {
   return shareDetails(context, row);
 }
 
-export async function handleInput(context, text: string) {
+export async function handleInput(context, text: string, fallback?: () => Promise<unknown>) {
   const { env, actor, to } = context;
   const session = await takeSession(env, actor);
-  if (!session) return menu(context, 'home');
+  if (!session) return fallback ? fallback() : menu(context, 'home');
   if (isAdminInput(session.view)) return adminInput(context, session, text);
   if (session.view === 'summary-prompt') {
     const value = text.trim();

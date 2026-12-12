@@ -9,11 +9,13 @@ import { runBroadcasts } from './broadcasts.ts';
 import { verifyWebhook, webhookStatus } from './setup-webhook.ts';
 import { commandsReady, syncBotCommands } from './bot-commands.ts';
 import { verifyWorkersAi, workersAiEnabled, workersAiReady } from './workers-ai.ts';
+import { summarySource } from './sources.ts';
 
 const minute = 60000;
 const day = 24 * 60 * minute;
 const groupTypes = new Set(['group', 'supergroup']);
 const legacyRuntime = new WeakMap();
+const isSummary = (command: string) => command === 'sum' || command === 'summary';
 
 function runtimeEnv(env) {
   if (env.BOT_TOKEN && env.BOT_TOKEN.trim() === env.BOT_TOKEN && env.WEBHOOK_SECRET) return env;
@@ -35,11 +37,13 @@ async function privateMessage(env, message) {
   const context = { env, actor, to: String(message.chat.id) };
   const command = commandOf(env, message.text);
   if (['start', 'menu', 'cancel'].includes(command)) return menu(context, 'home');
-  if (command === 'sum' || message.forward_origin) {
-    const source = message.forward_origin && !message.reply_to_message ? { ...message, reply_to_message: message } : message;
-    return manualSummary(env, actor, source);
+  if (isSummary(command) || message.forward_origin) {
+    return manualSummary(env, actor, message, summarySource(message, Boolean(message.forward_origin)));
   }
-  if (typeof message.text === 'string' && !message.text.startsWith('/')) return handleInput(context, message.text);
+  const source = summarySource(message, true);
+  const summarizeHere = () => manualSummary(env, actor, message, source);
+  if (typeof message.text === 'string' && !message.text.startsWith('/')) return handleInput(context, message.text, summarizeHere);
+  if (!message.text && (source.attachment || source.text || source.notes.length)) return summarizeHere();
   return menu(context, 'home');
 }
 
@@ -70,10 +74,10 @@ async function groupMessage(env, message) {
     await refreshManagers(env, group, to);
     return send(env, to, '群聊已接入。请在机器人私聊发送 /menu，选择「群聊定时总结」继续设置。', reply);
   }
-  if (command === 'sum') {
+  if (isSummary(command)) {
     if (!status) await identifyChat(env, message.chat);
     const actor = await rememberPerson(env, message.from);
-    return manualSummary(env, actor, message, group);
+    return manualSummary(env, actor, message, summarySource(message), group);
   }
 }
 
@@ -119,8 +123,8 @@ async function memberChanged(env, update) {
   ]);
 }
 
-async function processInbox(env, identifier: number) {
-  const row = await one(env, "UPDATE inbox SET state='running' WHERE id=? AND state='pending' RETURNING sealed", identifier);
+async function processInbox(env, identifier: number, state = 'pending') {
+  const row = await one(env, "UPDATE inbox SET state='running' WHERE id=? AND state=? RETURNING sealed", identifier, state);
   if (!row) return;
   try {
     const update = await openSeal(env, 'update', String(identifier), row.sealed);
@@ -146,23 +150,34 @@ async function webhook(request: Request, env, context) {
   const message = update.message ?? update.edited_message;
   const group = groupTypes.has(message?.chat?.type);
   const command = commandOf(env, message?.text);
-  const groupCommand = group && !update.edited_message && ['setup', 'sum'].includes(command);
+  const groupCommand = group && !update.edited_message && (command === 'setup' || isSummary(command));
   if (group && !groupCommand) await capture(env, message);
   if (groupCommand || update.callback_query || update.my_chat_member || update.chat_member || update.message?.chat?.type === 'private') {
     if (update.callback_query?.id) {
       context.waitUntil(telegram(env, 'answerCallbackQuery', { callback_query_id: update.callback_query.id }).catch(() => {}));
     }
     const identifier = update.update_id;
-    await run(env, 'INSERT OR IGNORE INTO inbox(id,sealed,created) VALUES(?,?,?)', identifier, await seal(env, 'update', String(identifier), update), Date.now());
-    context.waitUntil(processInbox(env, identifier).catch(() => {}));
+    const privateChat = update.message?.chat?.type === 'private';
+    const direct = privateChat && !command && !message.text?.startsWith('/');
+    const source = isSummary(command) ? summarySource(message) : (direct || (privateChat && message.forward_origin)) ? summarySource(message, true) : null;
+    let deferred = Boolean(source?.attachment || source?.article?.url);
+    if (deferred && direct && !message.forward_origin && typeof message.text === 'string' && message.from?.id) {
+      const owner = await tag(env, 'person', message.from.id);
+      if (await one(env, 'SELECT 1 FROM sessions WHERE owner=? AND expires>?', owner, Date.now())) deferred = false;
+    }
+    await run(env, 'INSERT OR IGNORE INTO inbox(id,sealed,created,state) VALUES(?,?,?,?)', identifier, await seal(env, 'update', String(identifier), update), Date.now(), deferred ? 'deferred' : 'pending');
+    if (!deferred) context.waitUntil(processInbox(env, identifier).catch(() => {}));
   }
   return new Response('ok', { headers: { 'Cache-Control': 'no-store' } });
 }
 
 async function scheduled(env, now: number) {
-  const pending = await all(env, "SELECT id FROM inbox WHERE state='pending' AND created>? ORDER BY id LIMIT 6", now - 20 * minute);
+  const [pending, deferred] = await Promise.all([
+    all(env, "SELECT id FROM inbox WHERE state='pending' AND created>? ORDER BY id LIMIT 6", now - 20 * minute),
+    all(env, "SELECT id FROM inbox WHERE state='deferred' AND created>? ORDER BY id LIMIT 2", now - 20 * minute)
+  ]);
   await Promise.allSettled([
-    ...pending.map(row => processInbox(env, row.id)), runSchedules(env, now), runBroadcasts(env, now),
+    ...pending.map(row => processInbox(env, row.id)), ...deferred.map(row => processInbox(env, row.id, 'deferred')), runSchedules(env, now), runBroadcasts(env, now),
     verifyWebhook(env, now),
     syncBotCommands(env, now),
     verifyWorkersAi(env, now),
