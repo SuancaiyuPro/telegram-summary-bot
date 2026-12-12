@@ -1,0 +1,209 @@
+import { openSeal, seal, utf8, id } from './security.ts';
+import { all, changed, chatTag, identifyChat, identityOf, one, run, stmt } from './storage.ts';
+import { adminOf, botId, clip, escape, replyOptions, send, size } from './telegram.ts';
+import { modelMessage, summarize } from './models.ts';
+
+const minute = 60000;
+const hour = 60 * minute;
+export const defaultZone = 'Asia/Shanghai';
+const formatters = new Map();
+
+export function zoneFormatter(zone: string) {
+  if (!formatters.has(zone)) {
+    const formatter = new Intl.DateTimeFormat('en-GB', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+    if (formatters.size >= 64) formatters.clear();
+    formatters.set(zone, formatter);
+  }
+  return formatters.get(zone);
+}
+
+function wallTime(time: number, zone: string) {
+  const parts = Object.fromEntries(zoneFormatter(zone).formatToParts(time).map(part => [part.type, Number(part.value)]));
+  return Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute);
+}
+
+export function nextDue(mode: string, setting: string, zone: string, after: number) {
+  if (mode === 'interval') return after + Number(setting) * minute;
+  const [hours, minutes] = setting.split(':').map(Number);
+  const localDay = Math.floor(wallTime(after, zone) / (24 * hour)) * 24 * hour;
+  for (let day = 0; day < 4; day++) {
+    const target = localDay + day * 24 * hour + hours * hour + minutes * minute;
+    const offsets = new Set([-24, 0, 24].map(h => wallTime(target + h * hour, zone) - (target + h * hour)));
+    const matches = [...offsets].map(offset => target - offset).filter(time => wallTime(time, zone) === target).sort((a, b) => a - b);
+    if (matches.length) {
+      if (matches[0] > after) return matches[0];
+      continue;
+    }
+    // A spring-forward gap runs at the first valid minute after the requested time.
+    const centers = [...offsets].map(offset => target - offset);
+    let first = null;
+    for (let time = Math.min(...centers); time <= Math.max(...centers) + 2 * hour; time += minute) {
+      if (wallTime(time, zone) >= target) {
+        first = time;
+        break;
+      }
+    }
+    if (first !== null && first > after) return first;
+  }
+  throw new Error('invalid_schedule');
+}
+
+const sensitive = /(?:\b(?:sk-(?:proj-|or-v1-)?[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{15,}|github_pat_[A-Za-z0-9_]{15,})\b|\b\d{6,15}:[A-Za-z0-9_-]{25,}\b)/g;
+export const redact = (text: string) => text.replace(sensitive, '[凭据已隐去]');
+
+export async function capture(env, message) {
+  if (message.from?.is_bot || typeof message.date !== 'number') return;
+  const text = clip(redact(String(message.text ?? message.caption ?? '')).trim(), 4096);
+  if (!text) return;
+  const chat = await chatTag(env, message.chat.id);
+  let status = await one(env, 'SELECT blocked,present FROM chats WHERE id=?', chat);
+  if (!status) {
+    await identifyChat(env, message.chat);
+    status = { blocked: 0, present: 1 };
+  }
+  if (status.blocked || !status.present) return;
+  const at = message.date * 1000;
+  const schedule = await one(env, 'SELECT collect_from FROM schedules WHERE chat=? AND active=1', chat);
+  const sealed = schedule && at >= schedule.collect_from ? await seal(env, 'group-message', `${chat}:${message.message_id}`, text) : null;
+  await run(env, `INSERT INTO chat_events(chat,message,at,chars,sealed)
+    SELECT ?,?,?,?,CASE WHEN EXISTS(SELECT 1 FROM schedules WHERE chat=? AND active=1 AND collect_from<=?) THEN ? ELSE NULL END
+    FROM chats WHERE id=? AND blocked=0 AND present=1
+    ON CONFLICT(chat,message) DO UPDATE SET chars=excluded.chars,sealed=excluded.sealed
+    WHERE excluded.sealed IS NOT NULL AND chat_events.sealed IS NOT NULL`, chat, message.message_id, at, size(text), chat, at, sealed, chat);
+}
+
+export async function dense(env, chat: string, since: number, until: number, supplied = 0) {
+  const stats = await one(env, 'SELECT count(*) AS messages,coalesce(sum(chars),0) AS chars FROM chat_events WHERE chat=? AND at>=? AND at<?', chat, since, until);
+  const hours = Math.max(1, (until - since) / hour);
+  const messagesPerHour = Number(env.POOL_MAX_MESSAGES_PER_HOUR) || 120;
+  const charsPerHour = Number(env.POOL_MAX_CHARS_PER_HOUR) || 12000;
+  return stats.messages >= hours * messagesPerHour || stats.chars >= hours * charsPerHour || supplied >= charsPerHour;
+}
+
+export function singleText(message) {
+  return String(message.quote?.text ?? message.reply_to_message?.text ?? message.reply_to_message?.caption ?? message.external_reply?.quote?.text ?? '').trim();
+}
+
+export function renderSingle(text: string) {
+  const safe = escape(clip(redact(text), 1900));
+  return size(text) > 25 ? `<blockquote expandable>${safe}</blockquote>` : safe;
+}
+
+export async function manualSummary(env, owner: string, message, chat?: string) {
+  const to = String(message.chat.id);
+  const reply = replyOptions(message);
+  const original = singleText(message);
+  if (!original) return send(env, to, '请回复一条文字消息或带附言的消息，再发送 /sum。', reply);
+  if (size(original) < 20) return send(env, to, '内容不足 20 字，无法总结。', reply);
+  const now = Date.now();
+  try {
+    const canReadChat = !chat || await adminOf(env, to, botId(env)).catch(() => false);
+    const allowPool = !chat || (canReadChat && !await dense(env, chat, now - hour, now + 1000, size(original)));
+    const output = await summarize(env, { owner, credential: 'auto', allowPool, chat, text: redact(original), kind: 'single' });
+    return send(env, to, renderSingle(output), { ...reply, parse_mode: 'HTML' });
+  } catch (error) {
+    return send(env, to, modelMessage(error), reply);
+  }
+}
+
+export async function groupAccess(env, group: string, user: string) {
+  const row = await one(env, 'SELECT * FROM chats WHERE id=? AND blocked=0 AND present=1', group);
+  if (!row) return null;
+  const identity = await openSeal(env, 'chat', group, row.identity);
+  const [userAdmin, botAdmin] = await Promise.all([adminOf(env, identity.id, user), adminOf(env, identity.id, botId(env))]);
+  return userAdmin && botAdmin ? identity : null;
+}
+
+export async function configure(env, group: string, owner: string, changes) {
+  const previous = await one(env, 'SELECT * FROM schedules WHERE chat=?', group);
+  const current = { mode: 'interval', setting: '120', zone: defaultZone, credential: null, use_pool: 0, active: 0, ...previous, ...changes };
+  if (previous && previous.owner !== owner && !Object.hasOwn(changes, 'credential')) current.credential = null;
+  const now = Math.floor(Date.now() / 1000) * 1000;
+  const start = previous?.active && current.active ? previous.window_start : now;
+  const collect = previous?.active && current.active ? previous.collect_from : now;
+  const due = nextDue(current.mode, current.setting, current.zone, now);
+  const statements = [stmt(env, `INSERT INTO schedules(chat,owner,mode,setting,zone,credential,use_pool,active,collect_from,window_start,next_due)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chat) DO UPDATE SET owner=excluded.owner,mode=excluded.mode,setting=excluded.setting,
+    zone=excluded.zone,credential=excluded.credential,use_pool=excluded.use_pool,active=excluded.active,collect_from=excluded.collect_from,
+    window_start=excluded.window_start,next_due=excluded.next_due,lease=NULL,lease_until=NULL,version=schedules.version+1 WHERE schedules.version=?`, group, owner, current.mode, current.setting,
+    current.zone, current.credential, current.use_pool, current.active, collect, start, due, previous?.version ?? -1)];
+  if (!current.active) statements.push(stmt(env, 'UPDATE chat_events SET sealed=NULL WHERE chat=? AND sealed IS NOT NULL AND EXISTS(SELECT 1 FROM schedules WHERE chat=? AND active=0)', group, group));
+  const [result] = await env.DB.batch(statements);
+  if (!changed(result)) throw new Error('schedule_changed');
+  return current;
+}
+
+const sections = [['topics', '主要话题'], ['resources', '资源分享'], ['technical', '技术讨论'], ['misc', '零散信息'], ['timeline', '时间线']];
+export function renderGroup(text: string, start: number, end: number, zone: string, truncated: boolean) {
+  const formatter = zoneFormatter(zone);
+  const title = `群聊总结 · ${escape(formatter.format(start))} — ${escape(formatter.format(end))}`;
+  const note = truncated ? '\n本期消息量较大，摘要基于处理上限内的消息。' : '';
+  try {
+    const json = JSON.parse(text.replace(/^```(?:json)?\s*|\s*```$/gi, ''));
+    return [title + note, ...sections.map(([key, label]) => {
+      const value = typeof json[key] === 'string' ? clip(redact(json[key]).trim(), 300) : '';
+      return `<b>${label}</b>\n<blockquote expandable>${escape(value || '本期暂无')}</blockquote>`;
+    })].join('\n\n');
+  } catch {
+    return `${title}${note}\n<blockquote expandable>${escape(clip(redact(text), 1600))}</blockquote>`;
+  }
+}
+
+async function snapshot(env, job) {
+  const rows = await all(env, 'SELECT message,at,sealed FROM chat_events WHERE chat=? AND at>=? AND at<? AND sealed IS NOT NULL ORDER BY at,message LIMIT 401', job.chat, job.window_start, job.next_due);
+  const formatter = zoneFormatter(job.zone);
+  const lines = [];
+  let bytes = 0;
+  for (const row of rows.slice(0, 400)) {
+    const text = await openSeal(env, 'group-message', `${job.chat}:${row.message}`, row.sealed);
+    const line = `[${formatter.format(row.at)}] ${text}`;
+    bytes += utf8(line).byteLength + 1;
+    if (bytes > 75000) break;
+    lines.push(line);
+  }
+  return { text: lines.join('\n'), truncated: lines.length < rows.length };
+}
+
+async function advance(env, job, now: number) {
+  const due = nextDue(job.mode, job.setting, job.zone, Math.max(now, job.next_due));
+  await env.DB.batch([
+    stmt(env, `UPDATE chat_events SET sealed=NULL WHERE chat=? AND at<? AND EXISTS(SELECT 1 FROM schedules WHERE chat=? AND lease=? AND active=1)`, job.chat, job.next_due, job.chat, job.lease),
+    stmt(env, 'UPDATE schedules SET window_start=?,next_due=?,lease=NULL,lease_until=NULL WHERE chat=? AND lease=?', job.next_due, due, job.chat, job.lease)
+  ]);
+}
+
+async function performDue(env, chat: string, now: number) {
+  const lease = id();
+  const job = await one(env, `UPDATE schedules SET lease=?,lease_until=? WHERE chat=? AND active=1 AND next_due<=? AND lease IS NULL
+    AND EXISTS(SELECT 1 FROM chats WHERE id=? AND blocked=0 AND present=1) RETURNING *`, lease, now + 3 * minute, chat, now, chat);
+  if (!job) return;
+  let owner;
+  try {
+    owner = await identityOf(env, 'person', job.owner);
+    const group = owner && await groupAccess(env, job.chat, owner.id);
+    if (!group) {
+      const paused = await run(env, 'UPDATE schedules SET active=0,lease=NULL,lease_until=NULL,version=version+1 WHERE chat=? AND lease=?', job.chat, lease);
+      if (changed(paused)) await run(env, 'UPDATE chat_events SET sealed=NULL WHERE chat=? AND NOT EXISTS(SELECT 1 FROM schedules WHERE chat=? AND active=1)', job.chat, job.chat);
+      if (owner) await send(env, owner.id, '群聊定时总结已暂停：配置者或机器人缺少管理员权限。').catch(() => {});
+      return;
+    }
+    const data = await snapshot(env, job);
+    if (data.text) {
+      const highDensity = await dense(env, job.chat, job.window_start, job.next_due, size(data.text)) || await dense(env, job.chat, job.next_due - hour, job.next_due);
+      const output = await summarize(env, { owner: job.owner, credential: job.credential, allowPool: Boolean(job.use_pool) && !highDensity, chat: job.chat, text: data.text, kind: 'group' });
+      const current = await one(env, 'SELECT 1 AS allowed FROM schedules JOIN chats ON chats.id=schedules.chat WHERE chat=? AND lease=? AND active=1 AND blocked=0 AND present=1', job.chat, lease);
+      if (current) await send(env, group.id, renderGroup(output, job.window_start, job.next_due, job.zone, data.truncated), { parse_mode: 'HTML' });
+    }
+  } catch (error) {
+    if (owner) await send(env, owner.id, `本期群聊定时总结未发送。${modelMessage(error)}`).catch(() => {});
+  } finally {
+    await advance(env, job, now);
+  }
+}
+
+export async function runSchedules(env, now: number) {
+  const expired = await all(env, 'SELECT * FROM schedules WHERE lease_until<=? AND lease IS NOT NULL LIMIT 12', now);
+  await Promise.allSettled(expired.map(job => advance(env, job, now)));
+  const due = await all(env, 'SELECT schedules.chat FROM schedules JOIN chats ON chats.id=schedules.chat WHERE active=1 AND next_due<=? AND lease IS NULL AND present=1 AND blocked=0 ORDER BY next_due LIMIT 4', now);
+  await Promise.allSettled(due.map(job => performDue(env, job.chat, now)));
+}

@@ -1,65 +1,53 @@
-# Telegram 消息总结机器人
+# Telegram AI 总结机器人
 
-在群里回复目标消息并发送 `/summary@你的机器人用户名`。私聊可直接转发目标消息，也可以回复目标消息后发送 `/summary`。机器人会在原会话里用简体中文回复摘要。使用 Telegram 的选中文字引用时，只总结选中的片段。
+`@SummaryRobot_bot` 的 TypeScript Worker。使用 `/menu` 打开私聊菜单，回复消息发送 `/sum`。选中 Telegram 引文时优先总结引文。首版处理文字、转发文字和附件附言。
 
-## 能读哪些消息
+## 功能
 
-| 消息 | 摘要来源 |
+- 「我的 API 余额」显示默认 API 的余额或用量入口。可配置 DeepSeek、OpenAI、OpenRouter，并为每把 Key 指定该服务商的模型 ID。
+- 「贡献 API Key」可按调用次数或 Token 设置限额，可按北京时间午夜或每 N 小时重置。贡献者可随时暂停，或公开 GitHub 用户名出现在机器人里的贡献墙。调用次数适合作为严格的调用上限。Token 限额在调用前保守预留，收到上游用量后结算。上游未返回用量时保留预留量。
+- 群管理员将机器人设为群管理员。群成员关系会自动注册，老群可发 `/setup` 刷新。管理员可在私聊给群设置 5–1440 分钟的间隔，或指定每日时刻和 IANA 时区。启动时，机器人会在群中说明采集和模型处理用途。定时结果按话题、资源、技术讨论、零散信息和时间线展示。
+- 高密度群聊只走自有 Key。人工总结使用发起人的 Key，定时总结使用配置者明确绑定的 Key。贡献池默认每小时上限为 120 条消息或 12,000 字，可在部署配置中调整。
+- 超级管理员可按 Telegram ID 添加管理员，也可搜索已启用机器人的用户名。管理员可管理群聊和发送公告，可撤销自己的操作。公告支持编辑已发消息，并报告发送或撤回结果。自动部署前的旧用户须再次与机器人交互，才会出现在新数据库的私聊公告名单中。
+- 单期群聊摘要最多处理 400 条且不超过 75 KB 正文，超过时在结果里提示。定时总结只使用启用后 Telegram 投递的消息。
+
+## 目录
+
+| 路径 | 用途 |
 | --- | --- |
-| 整条文字、选中的引文、转发 | Telegram 提供的正文或引用片段 |
-| 网页文章 | 转发或回复消息里的公开 HTTPS 链接，包括藏在「Source」或「原文」文字里的链接 |
-| 图片、截图、静态贴纸 | Cloudflare 提取出的可见内容和消息附言。识图可能漏掉小字 |
-| 语音、音频 | Whisper 转写和消息附言 |
-| PDF、DOCX、XLSX、XLS、ODT、ODS | 可提取的文档内容，扫描件识别效果取决于转换服务 |
-| TXT、MD、LOG、JSON、CSV、TSV | UTF-8 文本 |
-| 投票、清单 | 问题、选项、可用票数、任务状态 |
-| 视频、圆形视频、动图、动态贴纸 | Telegram 提供的封面或缩略图和附言 |
+| `src/worker.ts` | HTTP、Telegram Webhook 和定时任务入口 |
+| `src/security.ts`、`src/intake.ts` | 加密、鉴权、安全录入 Mini App |
+| `src/storage.ts`、`migrations/` | D1 访问、数据模型和迁移 |
+| `src/menu.ts`、`src/ui.ts`、`src/telegram.ts` | 菜单、输入流程和 Telegram 封装 |
+| `src/models.ts`、`src/summaries.ts` | 模型、贡献额度、消息采集和总结 |
+| `src/admin.ts`、`src/broadcasts.ts` | 权限、群策略、广播和撤回 |
 
-每次处理一条消息。引用相册中的单张图只处理该图，转发多条会分别回复。跨聊天只收到引用信息时，可选中原文引用或把原消息转发给机器人。网页需要公开访问，登录墙或仅靠页面脚本加载正文的站点可能无法读取。只收到标题或链接且读不到正文时，机器人会直接提示。每个 Telegram 附件最多 4 MiB，提取内容最多取前 12,000 个字符，并在部分内容读不到时给出提示。
+## 数据和运行密钥
 
-## GitHub + Cloudflare 免费部署
+API Key 通过私聊打开的 HTTPS Mini App 提交。服务器验证 Telegram `initData` 的签名、时效和用户，并原子消费一次性表单。API Key、Telegram 身份、群聊正文、公告正文、临时会话及待处理更新都用带随机 96 位 nonce 的 AES‑256‑GCM 加密。密文绑定记录 ID、用途和密钥版本。Telegram ID 和用户名查询用独立 HMAC 索引。明确公开的 GitHub 署名和用量数字可直接查询。
 
-需要 Telegram、GitHub 和 Cloudflare 账号，以及一台能运行 Node.js 22+ 的电脑来登记 Webhook。项目使用 Workers、Workflows 与 Workers AI 的免费额度。按免费套餐运行时，额度耗尽会暂停相应功能，无需 VPS、域名、OpenAI Key 或 Cloudflare API Token。Workers AI 有每日 10,000 Neurons 免费额度，图片、转写和文字摘要共享额度。
+群聊正文在每期处理完成后清除，过期消息和计数最晚由约 48 小时的清理任务删除。禁用 Worker 请求日志及追踪，应用不记录入站正文、凭据或供应商错误正文。模型摘要所需内容和请求凭据通过 HTTPS 发送到对应供应商，供应商的数据处理适用该服务商的设置和政策。
 
-1. 在 [@BotFather](https://t.me/BotFather) 用 `/newbot` 创建一个新机器人。保存 Bot Token 并记下机器人用户名。群里使用带用户名的命令，可以保留 Telegram 默认群隐私设置。
-2. 解压，将本目录中的文件推送到 GitHub 仓库。Cloudflare 控制台打开 **Workers & Pages → Create application → Import a repository**，选择该仓库。Worker 名称使用 `wrangler.toml` 里的 `telegram-summary-bot`，部署命令用 `npx wrangler deploy`。选仓库的主分支，后续推送会自动部署。
-3. 在 Worker 的 **Settings → Variables and Secrets** 中设置以下变量并部署。Webhook 密钥可用 `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"` 生成。
+在 **Worker → Settings → Variables and Secrets** 管理运行时密钥。测试和生产分别生成独立的密钥，分别使用测试机器人和不同的 D1 数据库。
 
-   | 名称 | 类型 | 值 |
-   | --- | --- | --- |
-   | `TG_BOT_TOKEN` | Secret | BotFather 提供的 Bot Token |
-   | `TG_WEBHOOK_SECRET` | Secret | 随机生成的 Webhook 密钥 |
-   | `BOT_USERNAME` | Text | 机器人用户名，例如 `example_summary_bot` |
-   | `DEEPSEEK_API_KEY` | Secret（可选） | 启用 DeepSeek Flash 生成摘要，按 DeepSeek API 用量计费 |
-   | `ALLOWED_USER_IDS` | Text（可选） | 逗号分隔的 Telegram 用户数字 ID |
-   | `ALLOWED_CHAT_IDS` | Text（可选） | 逗号分隔的聊天数字 ID |
+| Worker Secret | 内容 |
+| --- | --- |
+| `BOT_TOKEN` | BotFather 分配的 Token，生产 Worker 可继续使用已保存的 `TG_BOT_TOKEN` |
+| `WEBHOOK_SECRET` | 32–256 字符随机 URL 安全文本，生产 Worker 可继续使用已保存的 `TG_WEBHOOK_SECRET` |
+| `DATA_KEY_V1` | 32 字节独立随机值，标准 Base64 编码。后续版本使用 `DATA_KEY_V2` 等独立 Secret |
+| `LOOKUP_KEY` | 另一把独立的 32 字节随机值，标准 Base64 编码 |
+| `SUPER_ADMIN_ID` | 初始超级管理员 Telegram 数字 ID |
 
-   两个可选名单都设置时需同时匹配。留空则开放给所有可触发该机器人的 Telegram 用户。`/id` 可查询用户和聊天 ID，群里使用 `/id@机器人用户名`。
-4. 在电脑上把 `.dev.vars.example` 复制为 `.dev.vars`。填入同样的 Token、Webhook 密钥和实际的 `workers.dev` 地址。在项目目录运行 `npm run webhook` 完成登记。脚本运行本身无需安装 npm 依赖，且 `.dev.vars` 已被 Git 忽略。
-5. 向机器人私聊发 `/start`，再转发一条文字或语音测试。可运行 `npm run webhook -- --status` 查看 Telegram 的 Webhook 状态。
+密钥轮换时，先新增 `DATA_KEY_V2`，再将 `DATA_KEY_VERSION` 改为 `v2` 并部署。旧版 Secret 须保留到旧记录迁移或过期完成。`LOOKUP_KEY` 用于稳定索引，轮换它需同时重建索引和引用。审查生产迁移时应确认 D1 数据库、前一版本、环境变量和 Secret 名称。
 
-也可用命令行部署。执行 `npm ci` 和 `npm run deploy`，按 Wrangler 提示登录 Cloudflare，随后按第 3 步和第 4 步配置。启动机器人以后电脑可以关机。
+## GitHub + Cloudflare Workers 自动部署
 
-默认由 Cloudflare Workers AI 处理提交的内容。配置 DeepSeek 密钥后，附件仍由 Workers AI 解析，提取出的文字和引文会发到 DeepSeek 生成摘要。Cloudflare Workflows 保留处理状态 1 天，方便后台恢复并减少 Telegram 重复投递产生的重复摘要。
+1. 在 Cloudflare 建一个专用 D1 数据库。在原有生产 Worker 的 **Settings → Builds** 连接此 GitHub 仓库，生产分支用 `main`。测试可在独立 Worker 上连接重建分支。
+2. 在 Workers Builds 使用 Node 24（仓库含 `.node-version`），构建命令 `node --test`，部署命令 `npm run deploy`。构建凭据需能部署目标 Worker 并执行目标 D1 的迁移。GitHub Actions 也会运行测试。
+3. 生产使用 `wrangler.toml` 中已核对的地址、D1 绑定、机器人用户名及密钥版本。部署到独立测试 Worker 时，在 **Build variables** 填写 `WORKER_NAME`、`SUMMARY_D1_NAME`、`SUMMARY_D1_ID`、`PUBLIC_ORIGIN`、`BOT_USERNAME` 和 `DATA_KEY_VERSION`。可选 `POOL_MAX_MESSAGES_PER_HOUR` 和 `POOL_MAX_CHARS_PER_HOUR`。
+4. 部署脚本先应用 D1 迁移，再部署 Worker。当前生产配置会在部署后核对机器人用户名，并更新同地址 Webhook 的订阅类型，保留待投递更新。`/health` 显示加密与 D1 状态，`webhookReady: true` 表示已核对更新后的订阅。如果旧 Webhook 指向不同地址，需用已从安全存储载入的 `BOT_TOKEN`、`WEBHOOK_SECRET`、`PUBLIC_ORIGIN` 执行 `npm run webhook -- --set`。测试 Worker 也用该脚本设置 Webhook。
+5. `npm run webhook -- --status` 检查是否绑定到目标源地址。用测试机器人验证添加 API、用户与群聊权限、引用总结、定时任务以及撤销公告，再切生产。回滚时恢复此前 Worker 版本和 Webhook 设置；独立 D1 可继续保留供安全检查。
 
-## 即时预览
+Worker 的 Telegram 入站地址是 `POST /telegram`，健康检查为 `GET /health`。`node --test` 使用内存 SQLite 和模拟上游测试，不需要真实 Token、真实 API Key 或网络。
 
-在现有 Worker 中配置 `TG_INSTANT_VIEW` 后，机器人读取公开网页失败时会复用闲置账号的登录会话，尝试获取 Telegram 即时预览正文。能访问机器人的用户可以直接使用。部分缓存和只有标题的预览按读取失败处理。
-
-也可以打开 Worker 的 `/instant-view/setup`。页面只在尚未配置 `TG_INSTANT_VIEW` 时开放，通过浏览器直接连接 Telegram，支持扫码或验证码登录。登录后可以复制会话到 Cloudflare 的 Secret 设置。页面还会测试示例文章是否返回了正文。
-
-1. 在项目目录运行 `npm ci` 和 `npx wrangler login`，登录已部署这台机器人的 Cloudflare 账号。
-2. 运行 `npm run instant-view:authorize -- <文章链接>`，按提示在本地输入闲置账号的 API ID、API Hash 与登录验证码。脚本会测试文章正文，并把成功登录的会话写入现有 Worker 的 `TG_INSTANT_VIEW` Secret。
-3. 向机器人提交公开文章链接。读到预览正文时，机器人会在摘要后注明来源。
-
-登录会话可代表闲置账号操作，请只放在 Cloudflare Secret。停用时可删除 `TG_INSTANT_VIEW`，然后在闲置账号「设置 → 设备」结束这次登录会话。
-
-## 本地验证
-
-```sh
-npm test
-npm ci
-npx wrangler deploy --dry-run
-```
-
-[Telegram Bot API](https://core.telegram.org/bots/api) · [Cloudflare GitHub 集成](https://developers.cloudflare.com/workers/ci-cd/builds/git-integration/github-integration/) · [Workers AI 免费额度](https://developers.cloudflare.com/workers-ai/platform/pricing/)
+[Cloudflare Workers Builds](https://developers.cloudflare.com/workers/ci-cd/builds/) · [Telegram Bot API](https://core.telegram.org/bots/api)

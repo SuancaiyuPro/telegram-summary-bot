@@ -1,23 +1,23 @@
 name = "telegram-summary-bot"
-main = "src/worker.js"
-compatibility_date = "2026-12-01"
-compatibility_flags = ["nodejs_compat", "fetch_redirect_error", "global_fetch_strictly_public"]
+main = "src/worker.ts"
+compatibility_date = "2026-06-01"
 workers_dev = true
-preview_urls = false
 keep_vars = true
 
-[build]
-command = "node scripts/build-instant-view-setup.js"
-watch_dir = ["src", "scripts"]
+[observability]
+enabled = false
 
-[ai]
-binding = "AI"
+[vars]
+BOT_USERNAME = "SummaryRobot_bot"
+PUBLIC_ORIGIN = "https://telegram-summary-bot.2389078986.workers.dev"
+DATA_KEY_VERSION = "v1"
+SYNC_TELEGRAM_WEBHOOK = "1"
 
-[[workflows]]
-name = "telegram-summaries"
-binding = "SUMMARIES"
-class_name = "SummaryWorkflow"
+[triggers]
+crons = ["* * * * *"]
 
-[workflows.default_retention]
-success_retention = "1 day"
-error_retention = "1 day"
+[[d1_databases]]
+binding = "DB"
+database_name = "telegram-summary-bot-data"
+database_id = "52b1fdd0-2af2-44b9-af87-30c06d72bc04"
+migrations_dir = "migrations"
