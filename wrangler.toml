@@ -6,6 +6,10 @@ workers_dev = true
 preview_urls = false
 keep_vars = true
 
+[build]
+command = "node scripts/build-instant-view-setup.js"
+watch_dir = ["src", "scripts"]
+
 [ai]
 binding = "AI"
 

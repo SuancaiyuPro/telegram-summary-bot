@@ -1,16 +1,19 @@
 import { BaseTelegramClient, MemoryStorage, WebCryptoProvider, WebPlatform } from "@mtcute/web";
 
-export function createInstantViewClient(apiId, wasmInput, apiHash = "") {
+export function createInstantViewClient(apiId, wasmInput, apiHash = "", disableUpdates = true) {
+  const wasmModule = ArrayBuffer.isView(wasmInput) || wasmInput instanceof ArrayBuffer
+    ? new WebAssembly.Module(wasmInput)
+    : wasmInput;
   const platform = new WebPlatform();
   platform.isOnline = () => true;
   platform.onNetworkChanged = () => () => {};
   return new BaseTelegramClient({
     apiId,
     apiHash,
-    crypto: new WebCryptoProvider({ wasmInput }),
+    crypto: new WebCryptoProvider({ wasmInput: wasmModule }),
     platform,
     storage: new MemoryStorage(),
-    disableUpdates: true,
+    disableUpdates,
     logLevel: 0,
   });
 }

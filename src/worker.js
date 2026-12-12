@@ -1,10 +1,16 @@
 import { WorkflowEntrypoint } from "cloudflare:workers";
 import { instantViewReader } from "./instant-view.js";
+import { serveInstantViewSetup } from "./setup/index.js";
 import { readSource, summarize } from "./summary.js";
 import { sendReply } from "./telegram.js";
 import { handleWebhook } from "./webhook.js";
 
-export default { fetch: handleWebhook };
+export default {
+  fetch(request, env) {
+    const setup = serveInstantViewSetup(request, env);
+    return setup ?? handleWebhook(request, env);
+  },
+};
 
 export class SummaryWorkflow extends WorkflowEntrypoint {
   async run(event, step) {
