@@ -85,8 +85,9 @@ export function singleText(message) {
 }
 
 export function renderSingle(text: string) {
-  const safe = escape(clip(redact(text), 1900));
-  return size(text) > 25 ? `<blockquote expandable>${safe}</blockquote>` : safe;
+  const limited = clip(redact(text), 500);
+  const safe = escape(limited);
+  return size(limited) > 25 ? `<blockquote expandable>${safe}</blockquote>` : safe;
 }
 
 export async function manualSummary(env, owner: string, message, chat?: string) {

@@ -7,6 +7,7 @@ import { configure, defaultZone, groupAccess, redact, zoneFormatter } from './su
 import { button, clip, send } from './telegram.ts';
 import { pageNumber, paginate, prompt, screen } from './ui.ts';
 import { workersAiEnabled } from './workers-ai.ts';
+import { resetSummaryPrompt, saveSummaryPrompt, summaryPrompt } from './prompts.ts';
 
 const keyFor = ({ env, actor }, credential: string) => one(env, 'SELECT * FROM credentials WHERE id=? AND owner=?', credential, actor);
 const pageSize = 6;
@@ -17,7 +18,7 @@ async function home(context) {
   const key = await one(env, 'SELECT * FROM credentials WHERE owner=? ORDER BY preferred DESC,rowid LIMIT 1', actor);
   const balance = key ? `${providers[key.provider].label} · ${await quotaLabel(env, key)}` : '尚未添加';
   const role = await roleOf(env, actor);
-  const rows = [[button(clip(`我的 API 余额 · ${balance}`, 75), 'keys')], [button('贡献 API Key', 'pool'), button('群聊定时总结', 'groups')]];
+  const rows = [[button(clip(`我的 API 余额 · ${balance}`, 75), 'keys')], [button('贡献 API Key', 'pool'), button('群聊定时总结', 'groups')], [button('提示词设置', 'prompt')]];
   if (role !== 'user') rows.push([button('管理员', 'ad')]);
   return screen(context, 'AI 总结机器人\n回复一条消息并发送 /sum，生成摘要。', rows);
 }
@@ -67,6 +68,14 @@ async function sharedPool(context) {
   if (workersAiEnabled(context.env)) sources.unshift('Workers AI · 内置免费份额');
   const summary = sources.length ? sources.join('\n') : '暂无已启用的共享来源。';
   return screen(context, `共享贡献 API\n\n${summary}\n\n没有自有 Key 时，机器人会按群聊权限和剩余额度自动选用。`, [], 'pool');
+}
+
+async function promptPage(context, notice = '') {
+  const { text, custom } = await summaryPrompt(context.env, context.actor);
+  const rows = [[button('修改提示词', 'promptedit')]];
+  if (custom) rows[0].push(button('恢复默认', 'promptreset'));
+  const status = custom ? '当前使用自定义提示词' : '当前使用默认提示词';
+  return screen(context, `${notice ? `${notice}\n\n` : ''}提示词设置 · ${status}\n适用于你发起的 /sum 和私聊转发总结。\n\n${redact(text)}`, rows, 'home');
 }
 
 async function groups(context, value: string) {
@@ -151,6 +160,12 @@ export async function menu(context, data: string) {
   if (action === 'keys' || action === 'pool') return credentialList(context, action, value);
   if (action === 'wall') return wall(context, value);
   if (action === 'shared') return sharedPool(context);
+  if (action === 'prompt') return promptPage(context);
+  if (action === 'promptedit') return prompt(context, 'summary-prompt', null, '发送新的摘要提示词（最多 1800 字符）。', 'prompt');
+  if (action === 'promptreset') {
+    await resetSummaryPrompt(env, actor);
+    return promptPage(context, '已恢复默认提示词。');
+  }
   if (action === 'add') return screen(context, '添加 API Key\n请通过安全录入表单提交。', [[await formButton(env, actor)]], 'keys');
   if (action === 'groups') return groups(context, value);
   if (isAdminRoute(action)) return adminMenu(context, action, value);
@@ -195,6 +210,12 @@ export async function handleInput(context, text: string) {
   const session = await takeSession(env, actor);
   if (!session) return menu(context, 'home');
   if (isAdminInput(session.view)) return adminInput(context, session, text);
+  if (session.view === 'summary-prompt') {
+    const value = text.trim();
+    if (!value || [...value].length > 1800) return prompt(context, 'summary-prompt', null, '请输入 1–1800 字符的摘要提示词。', 'prompt');
+    await saveSummaryPrompt(env, actor, value);
+    return promptPage(context, '提示词已加密保存。');
+  }
   const key = session.data?.key;
   if (session.view === 'budget' || session.view === 'github') {
     const row = await keyFor(context, key);
