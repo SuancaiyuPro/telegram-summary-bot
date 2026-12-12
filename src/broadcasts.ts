@@ -1,7 +1,8 @@
 import { id, openSeal, seal } from './security.ts';
 import { all, changed, identityOf, one, run, stmt } from './storage.ts';
-import { send, telegram, TelegramError } from './telegram.ts';
+import { send, size, telegram, TelegramError } from './telegram.ts';
 import { redact } from './summaries.ts';
+import { botPolicy } from './policy.ts';
 
 const hour = 3600000;
 const period = 47 * hour;
@@ -47,11 +48,14 @@ async function deliver(env, row, now: number) {
     const target = await identityOf(env, row.kind, row.recipient);
     if (!target) return update(editing ? 'edit_failed' : 'failed');
     const content = await openSeal(env, 'broadcast', broadcast.id, broadcast.sealed);
+    const { foldAfter } = botPolicy(env);
+    const type = foldAfter > 0 && size(content) > foldAfter ? 'expandable_blockquote' : 'blockquote';
+    const entities = [{ type, offset: 0, length: content.length }];
     if (editing) {
-      await telegram(env, 'editMessageText', { chat_id: target.id, message_id: row.message, text: content, link_preview_options: { is_disabled: true } });
+      await telegram(env, 'editMessageText', { chat_id: target.id, message_id: row.message, text: content, entities, link_preview_options: { is_disabled: true } });
       return update('sent');
     }
-    const result = await send(env, target.id, content);
+    const result = await send(env, target.id, content, { entities });
     return update('sent', result.message_id);
   } catch (error) {
     if (error instanceof TelegramError && error.code === 429) return update(row.state, row.message, now + Math.max(60, error.retryAfter) * 1000);
@@ -119,4 +123,3 @@ export async function runBroadcasts(env, now: number) {
   await Promise.allSettled(reports.map(row => report(env, row)));
   await run(env, 'DELETE FROM broadcasts WHERE created<? AND (reported=1 OR undo_reported=1)', now - 49 * hour);
 }
-import { botPolicy } from './policy.ts';
