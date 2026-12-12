@@ -11,6 +11,7 @@ import { resetSummaryPrompt, saveSummaryPrompt, summaryPrompt } from './prompts.
 import { botPolicy, groupPolicy, scheduleInterval } from './policy.ts';
 import { budgetInput, budgetKeepsSession, budgetMenu, contributionUsage, isBudgetInput, isBudgetRoute } from './contribution-menu.ts';
 import { credentialDetails, credentialModelInput, credentialModelMenu, keyFor, keyLabel } from './credential-model-menu.ts';
+import { isFeedbackView, openFeedback, submitFeedback } from './feedback.ts';
 
 const pageSize = 6;
 
@@ -19,7 +20,7 @@ async function home(context) {
   const key = await one(env, 'SELECT * FROM credentials WHERE owner=? ORDER BY preferred DESC,rowid LIMIT 1', actor);
   const balance = key ? `${providers[key.provider].label} · ${await quotaLabel(env, key)}` : '尚未添加';
   const role = await roleOf(env, actor);
-  const rows = [[button(clip(`我的 API 余额 · ${balance}`, 75), 'keys')], [button('贡献 API Key', 'pool'), button('群聊定时总结', 'groups')], [button('提示词设置', 'prompt')]];
+  const rows = [[button(clip(`我的 API 余额 · ${balance}`, 75), 'keys')], [button('贡献 API Key', 'pool'), button('群聊管理', 'groups')], [button('提示词设置', 'prompt'), button('Bug 反馈', 'feedback')]];
   if (role !== 'user') rows.push([button('管理员', 'ad')]);
   return screen(context, botPolicy(env).enabled ? 'AI 总结机器人\n回复一条消息并发送 /sum，生成摘要。' : 'AI 总结机器人\n管理员已暂停摘要服务。', rows);
 }
@@ -80,7 +81,7 @@ async function groups(context, value: string) {
     return group && [button(clip(group.title, 35), `g:${item.id}`)];
   }));
   const rows = allowed.flatMap(result => result.status === 'fulfilled' && result.value ? [result.value] : []);
-  const text = rows.length ? '我管理的群聊 · 选择要设置的群' : '此页暂无可管理的群。将机器人设为群管理员后，在群中发送 /setup 完成接入。';
+  const text = rows.length ? '群聊管理 · 选择要设置的群' : '群聊管理\n此页暂无可管理的群。将机器人设为群管理员后，在群中发送 /setup 完成接入。';
   return screen(context, text, paginate(rows, page, 'groups', list.length > pageSize), 'home');
 }
 
@@ -151,8 +152,10 @@ const keyRoutes = new Set(['key', 'default', 'del', 'delok', 'share', 'startshar
 export async function menu(context, data: string) {
   const [action, value = ''] = data.split(':');
   const { env, actor } = context;
+  if (action === 'fbsend') return submitFeedback(context, value);
   if (action !== 'gkv' && action !== 'modelpick' && !budgetKeepsSession(action)) await run(env, 'DELETE FROM sessions WHERE owner=?', actor);
   if (action === 'home') return home(context);
+  if (action === 'feedback') return openFeedback(context);
   if (action === 'keys' || action === 'pool') return credentialList(context, action, value);
   if (action === 'wall') return wall(context, value);
   if (action === 'shared') return sharedPool(context);
@@ -208,6 +211,7 @@ export async function handleInput(context, text: string, fallback?: () => Promis
   const { env, actor, to } = context;
   const session = await takeSession(env, actor);
   if (!session) return fallback ? fallback() : menu(context, 'home');
+  if (isFeedbackView(session.view)) return openFeedback(context);
   if (isAdminInput(session.view)) return adminInput(context, session, text);
   if (isBudgetInput(session.view)) return budgetInput(context, session, text);
   if (session.view === 'credential-model-input') return credentialModelInput(context, session, text);

@@ -6,7 +6,7 @@ const commands = {
   menu: { command: 'menu', description: '打开主菜单' },
   sum: { command: 'sum', description: '回复或引用一条消息并总结' },
   cancel: { command: 'cancel', description: '取消当前操作' },
-  setup: { command: 'setup', description: '接入群聊定时总结（群管理员）' }
+  setup: { command: 'setup', description: '接入群聊管理（群管理员）' }
 };
 const privateCommands = [commands.menu, commands.sum, commands.start, commands.cancel];
 const scopes = {
@@ -16,7 +16,7 @@ const scopes = {
   all_chat_administrators: [commands.sum, commands.setup]
 };
 // Change the revision when an existing installation needs a new command list.
-const revision = 'telegram-commands-v1';
+const revision = 'telegram-commands-v2';
 
 export async function commandsReady(env) {
   return Boolean(await one(env, "SELECT 1 FROM runtime_state WHERE name=? AND value='verified'", revision));
