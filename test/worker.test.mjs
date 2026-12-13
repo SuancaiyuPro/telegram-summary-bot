@@ -14,7 +14,7 @@ import { defaultSummaryPrompt } from '../src/prompts.ts';
 import { publicArticleUrl, readArticle } from '../src/articles.ts';
 import { summarySource } from '../src/sources.ts';
 
-const migration = ['0001_initial.sql', '0002_webhook_registration.sql', '0003_workers_ai_pool.sql', '0004_summary_prompts.sql', '0005_processing_notices.sql', '0006_bot_policy.sql', '0007_group_policy.sql', '0008_api_and_work_queue.sql'].map(name => readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8')).join('\n');
+const migration = ['0001_initial.sql', '0002_webhook_registration.sql', '0003_workers_ai_pool.sql', '0004_summary_prompts.sql', '0005_processing_notices.sql', '0006_bot_policy.sql', '0007_group_policy.sql', '0008_api_and_work_queue.sql', '0009_scheduled_sharing_and_retries.sql'].map(name => readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8')).join('\n');
 const person = { id: 4100000001, first_name: 'Check user', username: 'test_integration_user' };
 const other = { id: 4100000002, first_name: 'Other', username: 'test_other_user' };
 const group = { id: -1004100000003, type: 'supergroup', title: 'Test group identity' };
@@ -60,7 +60,7 @@ function fixture(t) {
   const status = new Map();
   const files = new Map();
   const pages = new Map();
-  const faults = { deleteRateLimits: 0, botMemberError: 0, botListedAsAdmin: false, adminListError: 0, fullGroupRead: false, feedbackDeliveryError: 0 };
+  const faults = { deleteRateLimits: 0, botMemberError: 0, botListedAsAdmin: false, adminListError: 0, fullGroupRead: false, feedbackDeliveryError: 0, completionTimeouts: 0 };
   const webhook = { url: `${env.PUBLIC_ORIGIN}/telegram`, allowed_updates: ['message'], max_connections: 40 };
   const commandLists = new Map();
   let menuButton = { type: 'default' };
@@ -69,7 +69,7 @@ function fixture(t) {
   globalThis.fetch = async (url, options) => {
     const parsed = new URL(url);
     const method = parsed.pathname.split('/').at(-1);
-    const body = options.body && JSON.parse(options.body);
+    const body = options.body instanceof FormData ? options.body : options.body && JSON.parse(options.body);
     const call = { host: parsed.hostname, path: parsed.pathname, method, body, headers: options.headers, authorization: options.headers?.Authorization,
       geminiKey: options.headers?.['x-goog-api-key'], redirect: options.redirect, cache: options.cache };
     calls.push(call);
@@ -79,6 +79,14 @@ function fixture(t) {
     }
     if (parsed.hostname !== 'api.telegram.org') {
       if (method === 'balance') return Response.json({ balance_infos: [{ currency: 'CNY', total_balance: '12.30' }] });
+      if (method === 'transcriptions') return Response.json({ text: '语音中讨论了四月活动、各成员负责事项和需要交付的材料。' });
+      if (method === 'completions' && faults.completionTimeouts > 0) {
+        faults.completionTimeouts--;
+        return new Response(null, { status: 504 });
+      }
+      if (method === 'completions' && body.messages.some(message => Array.isArray(message.content))) {
+        return Response.json({ choices: [{ message: { content: '图片里显示项目列表和每个阶段的验收日期。' } }], usage: { total_tokens: 5 } });
+      }
       return Response.json({ choices: [{ message: { content: body.messages[0].content.includes('时间戳')
         ? '{"topics":"方向","resources":"链接","technical":"架构","misc":"信息","timeline":"上午部署"}'
         : '这是一段超过二十五个字的测试摘要，用于验证机器人能够创建折叠引用。' } }], usage: { total_tokens: 7 } });
@@ -413,6 +421,111 @@ test('the dispatcher starts rich jobs without cron and updates a waiting notice 
   assert.match(app.lastText(), /测试摘要/);
   assert.ok(app.calls.some(call => call.method === 'deleteMessage' && call.body.message_id === queued.responseMessageId));
   assert.equal(app.row('SELECT sealed FROM inbox ORDER BY id DESC').sealed, null);
+});
+
+test('a contributor must explicitly authorize scheduled group summaries and can revoke that permission', async t => {
+  const app = fixture(t);
+  await addKey(app, other, 'scheduled-donor-test', { provider: 'openai' });
+  const donor = app.row('SELECT * FROM credentials');
+  await app.callback(other, `startshare:${donor.id}`);
+  await app.message(person, '/setup', { chat: group });
+  const chat = await chatTag(app.env, group.id);
+  const owner = await tag(app.env, 'person', person.id);
+  await app.callback(person, `gp1:${chat}`);
+  assert.match(app.lastText(), /未找到开启允许群聊定时总结的贡献API/);
+  await app.callback(person, `ge1:${chat}`);
+  assert.match(app.lastText(), /未找到开启允许群聊定时总结的贡献API/);
+  await app.callback(person, `grantdue1:${donor.id}`);
+  assert.equal(app.row('SELECT scheduled_sharing FROM credentials').scheduled_sharing, 0);
+  app.env.WORKERS_AI_POOL = '1';
+  app.env.AI = { async run() { throw new Error('Scheduled summaries must not implicitly call Workers AI'); } };
+  const options = { owner, credential: null, allowPool: true, chat, kind: 'group', text: '待总结的测试文本' };
+  await assert.rejects(summarize(app.env, options), { code: 'scheduled_pool_missing' });
+  await app.callback(other, `grantdue:${donor.id}`);
+  await app.callback(other, app.buttons().find(button => button.text === '确认允许').callback_data);
+  await app.callback(person, `ge1:${chat}`);
+  assert.equal(app.row('SELECT active FROM schedules WHERE chat=?', chat).active, 1);
+  await summarize(app.env, options);
+  assert.equal(app.calls.filter(call => call.method === 'completions').at(-1).authorization, 'Bearer scheduled-donor-test');
+  const approved = app.row('SELECT * FROM credentials');
+  await app.callback(other, `grantdue0:${donor.id}`);
+  assert.equal(await reserve(app.env, approved, 1, now(), true), null);
+  await assert.rejects(summarize(app.env, options), { code: 'scheduled_pool_missing' });
+  await summarize(app.env, { ...options, kind: 'single' });
+  assert.equal(app.calls.filter(call => call.method === 'completions').at(-1).authorization, 'Bearer scheduled-donor-test');
+});
+
+test('one authorized retry restores the original summary source without targeting another chat or user', async t => {
+  const app = fixture(t);
+  await addKey(app, person);
+  await identifyChat(app.env, group, true);
+  const original = { chat: group, message_id: 321, text: '正式会议决定了具体的活动时间和清单，所有参与者明天前要提交报名信息。' };
+  app.faults.completionTimeouts = 1;
+  await app.message(person, '/sum', { chat: group, reply_to_message: original });
+  const failed = app.calls.filter(call => call.method === 'sendMessage' && /响应超时/.test(call.body.text)).at(-1);
+  const retry = failed.body.reply_markup.inline_keyboard[0][0].callback_data;
+  assert.match(retry, /^retry:[a-f0-9]{32}$/);
+  const grant = app.row('SELECT * FROM summary_retries');
+  assert.ok(!grant.sealed.includes(original.text));
+  const click = (from, chat = group) => app.update({ callback_query: {
+    id: 'test-retry', from, data: retry, message: { chat, message_id: failed.responseMessageId }
+  } });
+  await click(other);
+  await click(person, { type: 'private', id: person.id });
+  assert.equal(app.calls.filter(call => call.method === 'completions').length, 1);
+  await click(person);
+  await click(person);
+  const requests = app.calls.filter(call => call.method === 'completions');
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].body.messages[1].content, original.text);
+  const result = app.calls.find(call => call.method === 'sendMessage' && /测试摘要/.test(call.body.text));
+  assert.equal(result.body.reply_parameters.message_id, original.message_id);
+  assert.equal(app.row('SELECT count(*) AS total FROM summary_retries').total, 0);
+});
+
+test('a stalled rich job issues a retry notice and clears stale encrypted input', async t => {
+  const app = fixture(t);
+  await addKey(app, person);
+  const identifier = 1234;
+  const start = now() - 5 * 60000;
+  const message = { chat: { type: 'private', id: person.id }, from: person, message_id: 23, text: 'https://telegra.ph/retry-demo' };
+  app.database.prepare("INSERT INTO inbox(id,sealed,state,created,started) VALUES(?,?,'rich-running',?,?)")
+    .run(identifier, await seal(app.env, 'update', String(identifier), { message }), start, start);
+  await app.cron(now());
+  assert.match(app.lastText(), /这次总结处理超时/);
+  assert.ok(app.buttons().some(button => button.text === '重试'));
+  assert.equal(app.row('SELECT sealed FROM inbox WHERE id=?', identifier).sealed, null);
+});
+
+test('a configured personal credential handles images and voice under group density limits', async t => {
+  const app = fixture(t);
+  await addKey(app, person, fakeKey, { provider: 'openai', model: 'gpt-5-mini', requestHeaders: 'X-Test-Project: personal' });
+  const key = app.row('SELECT id FROM credentials').id;
+  await app.callback(person, `keyvision:${key}`);
+  await app.message(person, 'my-vision-model');
+  await app.callback(person, `keyaudio:${key}`);
+  await app.message(person, 'whisper-1');
+  const chat = await identifyChat(app.env, group, true);
+  app.database.prepare("INSERT INTO group_policy(group_id,key,value) VALUES(?,'densityChars',20)").run(chat);
+  const caption = '群聊正在讨论项目交付和活动安排，请对下面的主要内容进行识别。';
+  app.files.set('personal-photo', Uint8Array.of(255, 216, 255, 219));
+  app.files.set('personal-audio', new TextEncoder().encode('OggS data'));
+  await app.message(person, '/sum', { chat: group, reply_to_message: { chat: group, caption, photo: [{ file_id: 'personal-photo' }] } });
+  const vision = app.calls.find(call => call.method === 'completions' && call.body.model === 'my-vision-model');
+  assert.match(vision.body.messages[1].content.find(part => part.type === 'image_url').image_url.url, /^data:image\/jpeg;base64,/);
+  assert.equal(vision.headers['x-test-project'], 'personal');
+  const firstSummary = app.calls.find(call => call.method === 'completions' && call.body.model === 'gpt-5-mini');
+  assert.match(firstSummary.body.messages[1].content, /图片里显示项目列表/);
+  await app.message(person, '/sum', { chat: group, reply_to_message: { chat: group, caption, voice: { file_id: 'personal-audio', duration: 28 } } });
+  const audio = app.calls.find(call => call.method === 'transcriptions');
+  assert.equal(audio.body.get('model'), 'whisper-1');
+  assert.equal(audio.body.get('file').name, 'audio.ogg');
+  assert.equal(audio.authorization, `Bearer ${fakeKey}`);
+  assert.equal(audio.headers['Content-Type'], undefined);
+  const summary = app.calls.filter(call => call.method === 'completions' && call.body.model === 'gpt-5-mini').at(-1);
+  assert.match(summary.body.messages[1].content, /语音中讨论了四月活动/);
+  assert.equal(summary.authorization, `Bearer ${fakeKey}`);
+  assert.equal(app.row('SELECT requests FROM usage_totals WHERE credential=?', key).requests, 4);
 });
 
 test('stores ciphertext with independent nonces and authenticates record purpose and version', async t => {
