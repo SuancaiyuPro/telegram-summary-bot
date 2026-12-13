@@ -13,6 +13,7 @@ import { summarySource } from './sources.ts';
 import { activateProcessingNotice, deleteCommandMessage, finishProcessingNotice, processingNotice, recoverProcessingNotices, startProcessingNotice } from './processing-notices.ts';
 import { botPolicy, withPolicy } from './policy.ts';
 import { hasFeedbackDraft, isFeedbackView, previewFeedback } from './feedback.ts';
+import { enqueueRetry, isRetryCallback, retryMarkup } from './summary-retries.ts';
 
 const minute = 60000;
 const day = 24 * 60 * minute;
@@ -47,7 +48,7 @@ function summaryCommandSource(env, message, direct = false) {
   return summarySource(message, direct, imageMb);
 }
 
-async function privateMessage(env, message, hasNotice = false) {
+async function privateMessage(env, message, summaryState = {}) {
   if (!message.from || message.from.is_bot) return;
   const actor = await rememberPerson(env, message.from, true);
   const context = { env, actor, to: String(message.chat.id) };
@@ -59,10 +60,11 @@ async function privateMessage(env, message, hasNotice = false) {
     return screen(context, '请直接输入反馈文字。', [], 'home');
   }
   if (isSummary(command) || message.forward_origin) {
-    return manualSummary(env, actor, message, summaryCommandSource(env, message, Boolean(message.forward_origin)), undefined, isSummary(command), hasNotice);
+    return manualSummary(env, actor, message, summaryCommandSource(env, message, Boolean(message.forward_origin)), undefined,
+      { ...summaryState, command: isSummary(command) });
   }
   const source = summarySource(message, true, imageMb);
-  const summarizeHere = () => manualSummary(env, actor, message, source, undefined, false, hasNotice);
+  const summarizeHere = () => manualSummary(env, actor, message, source, undefined, summaryState);
   if (typeof message.text === 'string' && !message.text.startsWith('/')) return handleInput(context, message.text, summarizeHere);
   if (!message.text && (source.attachment || source.text || source.notes.length)) return summarizeHere();
   return menu(context, 'home');
@@ -80,7 +82,7 @@ async function callback(env, query) {
   }
 }
 
-async function groupMessage(env, message, hasNotice = false) {
+async function groupMessage(env, message, summaryState = {}) {
   const group = await chatTag(env, message.chat.id);
   const status = await one(env, 'SELECT present,blocked FROM chats WHERE id=?', group);
   if (status?.blocked || status?.present === 0 || !message.from || message.from.is_bot) return;
@@ -101,7 +103,7 @@ async function groupMessage(env, message, hasNotice = false) {
   if (isSummary(command)) {
     if (!status) await identifyChat(env, message.chat);
     const actor = await rememberPerson(env, message.from);
-    return manualSummary(env, actor, message, summaryCommandSource(env, message), group, true, hasNotice);
+    return manualSummary(env, actor, message, summaryCommandSource(env, message), group, { ...summaryState, command: true });
   }
 }
 
@@ -161,16 +163,28 @@ async function processInbox(env, row) {
   try {
     if (notice) await activateProcessingNotice(env, notice).catch(() => {});
     const update = await openSeal(env, 'update', String(row.id), row.sealed);
-    if (update.my_chat_member) await membership(env, update.my_chat_member);
+    const summaryState = {
+      hasNotice: Boolean(notice),
+      ...(row.started ? {
+        active: async () => Boolean(await one(env, "SELECT 1 FROM inbox WHERE id=? AND state='rich-running' AND started=?", row.id, row.started)),
+        onNotice: (noticeId: string) => run(env, "UPDATE inbox SET notice_id=? WHERE id=? AND state='rich-running' AND started=?", noticeId, row.id, row.started)
+      } : {})
+    };
+    if (update.retry_summary) {
+      const { message, source, command } = update.retry_summary;
+      const owner = await tag(env, 'person', message.from.id);
+      const group = groupTypes.has(message.chat.type) ? await chatTag(env, message.chat.id) : undefined;
+      await manualSummary(env, owner, message, source, group, { ...summaryState, command, retried: true });
+    } else if (update.my_chat_member) await membership(env, update.my_chat_member);
     else if (update.chat_member) await memberChanged(env, update.chat_member);
     else if (update.callback_query) await callback(env, update.callback_query);
-    else if (update.message?.chat?.type === 'private') await privateMessage(env, update.message, Boolean(notice));
-    else if (update.message) await groupMessage(env, update.message, Boolean(notice));
+    else if (update.message?.chat?.type === 'private') await privateMessage(env, update.message, summaryState);
+    else if (update.message) await groupMessage(env, update.message, summaryState);
   } catch {
     // Telegram may have accepted an outgoing request before a timeout. Keep a receipt to avoid sending twice.
   } finally {
     if (notice) await finishProcessingNotice(env, notice).catch(() => {});
-    await run(env, "UPDATE inbox SET state='done',sealed=NULL WHERE id=?", row.id);
+    await run(env, "UPDATE inbox SET state='done',sealed=NULL WHERE id=? AND state IN ('running','rich-running')", row.id);
   }
 }
 
@@ -185,7 +199,7 @@ async function processRich(env) {
     SELECT id FROM inbox WHERE state IN ('deferred','preparing') AND created>? ORDER BY id LIMIT 1)
     AND state='deferred'
     AND (SELECT count(*) FROM inbox WHERE state='rich-running' AND started>?)<?
-    RETURNING id,sealed,notice_id`, now, now - 20 * minute, now - 4 * minute, queueSlots);
+    RETURNING id,sealed,notice_id,started`, now, now - 20 * minute, now - 4 * minute, queueSlots);
   if (!row) return false;
   await processInbox(env, row);
   return true;
@@ -245,6 +259,18 @@ async function webhook(request: Request, env, context) {
   if (!update || !Number.isSafeInteger(update.update_id)) return new Response(null, { status: 400 });
   env = await withPolicy(env);
   if (env.SYNC_TELEGRAM_WEBHOOK === '1') context.waitUntil(verifyWebhook(env, Date.now()).catch(() => {}));
+  if (isRetryCallback(update.callback_query?.data)) {
+    const query = update.callback_query;
+    const retry = await enqueueRetry(env, query, update.update_id);
+    context.waitUntil(telegram(env, 'answerCallbackQuery', { callback_query_id: query.id,
+      text: retry ? '已重新提交总结。' : '仅发起者可以在有效期内重试一次。' }).catch(() => {}));
+    if (retry) {
+      context.waitUntil(telegram(env, 'editMessageReplyMarkup', { chat_id: query.message.chat.id, message_id: query.message.message_id,
+        reply_markup: { inline_keyboard: [] } }).catch(() => {}));
+      context.waitUntil(prepareRich(env, update.update_id, retry.message, retry.command).catch(() => {}));
+    }
+    return new Response('ok', { headers: { 'Cache-Control': 'no-store' } });
+  }
   const message = update.message ?? update.edited_message;
   const group = groupTypes.has(message?.chat?.type);
   const command = commandOf(env, message?.text ?? message?.caption);
@@ -280,12 +306,35 @@ async function webhook(request: Request, env, context) {
   return new Response('ok', { headers: { 'Cache-Control': 'no-store' } });
 }
 
+async function recoverTimedOutRich(env, now: number) {
+  const rows = await all(env, "SELECT id FROM inbox WHERE state='rich-running' AND started<? ORDER BY started LIMIT 4", now - 4 * minute);
+  await Promise.allSettled(rows.map(async ({ id }) => {
+    const row = await one(env, "SELECT sealed,notice_id FROM inbox WHERE id=? AND state='rich-running' AND started<?", id, now - 4 * minute);
+    if (!row) return;
+    const taken = await run(env, "UPDATE inbox SET state='done',sealed=NULL WHERE id=? AND state='rich-running' AND started<?", id, now - 4 * minute);
+    if (!changed(taken)) return;
+    if (row.notice_id) {
+      const notice = await processingNotice(env, row.notice_id).catch(() => null);
+      if (notice) await finishProcessingNotice(env, notice).catch(() => {});
+    }
+    const update = await openSeal(env, 'update', String(id), row.sealed);
+    const message = update.retry_summary?.message ?? update.message;
+    if (!message?.from?.id || !message?.chat?.id) return;
+    const group = groupTypes.has(message.chat.type);
+    if (group && !await one(env, 'SELECT 1 FROM chats WHERE id=? AND present=1 AND blocked=0', await chatTag(env, message.chat.id))) return;
+    const command = update.retry_summary?.command ?? isSummary(commandOf(env, message.text ?? message.caption));
+    const source = update.retry_summary?.source ??
+      (command ? summaryCommandSource(env, message) : summarySource(message, true, botPolicy(env).imageMb));
+    if (!source) return;
+    const owner = await tag(env, 'person', message.from.id);
+    const retry = update.retry_summary ? {} : await retryMarkup(env, owner, message, source, command);
+    await send(env, String(message.chat.id), '这次总结处理超时。', { ...summaryReplyOptions(message, command), ...retry }, 5000);
+  }));
+}
+
 async function scheduled(env, now: number) {
-  await env.DB.batch([
-    stmt(env, "UPDATE inbox SET state='deferred' WHERE state='preparing' AND created<?", now - 10_000),
-    stmt(env, "UPDATE processing_notices SET next_attempt=? WHERE id IN (SELECT notice_id FROM inbox WHERE state='rich-running' AND started<?)", now, now - 4 * minute),
-    stmt(env, "UPDATE inbox SET state='done',sealed=NULL WHERE state='rich-running' AND started<?", now - 4 * minute)
-  ]);
+  await run(env, "UPDATE inbox SET state='deferred' WHERE state='preparing' AND created<?", now - 10_000);
+  await recoverTimedOutRich(env, now);
   const [pending, deferred] = await Promise.all([
     all(env, "SELECT id FROM inbox WHERE state='pending' AND created>? ORDER BY id LIMIT 6", now - 20 * minute),
     one(env, "SELECT 1 FROM inbox WHERE state='deferred' AND created>? LIMIT 1", now - 20 * minute)
@@ -304,6 +353,7 @@ async function scheduled(env, now: number) {
       stmt(env, 'DELETE FROM usage_windows WHERE expires<?', now - day),
       stmt(env, 'DELETE FROM workers_ai_usage WHERE day<?', now - 2 * day),
       stmt(env, 'DELETE FROM processing_notices WHERE expires<=?', now),
+      stmt(env, 'DELETE FROM summary_retries WHERE expires<=?', now),
       stmt(env, 'DELETE FROM chat_events WHERE at<?', now - 2 * day),
       stmt(env, "UPDATE inbox SET sealed=NULL,state='done' WHERE sealed IS NOT NULL AND created<?", now - 20 * minute),
       stmt(env, 'DELETE FROM inbox WHERE created<?', now - 2 * day)
@@ -318,7 +368,8 @@ export default {
     try {
       if (path === '/health' && request.method === 'GET') {
         if (!env.DB || !env.BOT_TOKEN || !env.WEBHOOK_SECRET || !/^[1-9]\d{0,15}$/.test(env.SUPER_ADMIN_ID ?? '') || !env.PUBLIC_ORIGIN) return new Response('unavailable', { status: 503 });
-        await Promise.all([one(env, 'SELECT id FROM people LIMIT 1'), one(env, 'SELECT notice_id FROM inbox LIMIT 1'), tag(env, 'health', 'ready')]);
+        await Promise.all([one(env, 'SELECT id FROM people LIMIT 1'), one(env, 'SELECT notice_id FROM inbox LIMIT 1'),
+          one(env, 'SELECT id FROM summary_retries LIMIT 1'), tag(env, 'health', 'ready')]);
         const [webhook, telegramCommandsReady, freePoolReady] = await Promise.all([
           env.SYNC_TELEGRAM_WEBHOOK === '1' ? webhookStatus(env) : {},
           env.SYNC_BOT_COMMANDS === '1' ? commandsReady(env) : undefined,

@@ -1,6 +1,6 @@
 import { all, one, roleOf, run, setSession, takeSession } from './storage.ts';
 import { id } from './security.ts';
-import { providers, quotaLabel, storedCredential } from './models.ts';
+import { noScheduledContribution, providers, quotaLabel, scheduledPoolAvailable, storedCredential } from './models.ts';
 import { formButton } from './intake.ts';
 import { adminInput, adminMenu, isAdminInput, isAdminRoute } from './admin.ts';
 import { configure, defaultZone, groupAccess, redact, zoneFormatter } from './summaries.ts';
@@ -42,8 +42,9 @@ async function credentialList(context, route: string, value: string) {
 
 async function shareDetails(context, row) {
   const usage = await contributionUsage(context.env, row);
-  return screen(context, `贡献 API Key · ${providers[row.provider].label}\n状态：${row.sharing ? '共享中' : '已暂停'}\n每个周期最多 ${usage.amount}\n本周期还可使用 ${usage.remaining}\n${usage.reset}\n贡献墙：${row.github || '未署名'}`, [
+  return screen(context, `贡献 API Key · ${providers[row.provider].label}\n状态：${row.sharing ? '共享中' : '已暂停'}\n定时总结授权 · ${row.scheduled_sharing ? '已允许' : '未允许'}\n每个周期最多 ${usage.amount}\n本周期还可使用 ${usage.remaining}\n${usage.reset}\n贡献墙：${row.github || '未署名'}`, [
     [button(row.sharing ? '暂停贡献' : '开启贡献', `${row.sharing ? 'stop' : 'startshare'}:${row.id}`)],
+    [button(row.scheduled_sharing ? '关闭群聊定时总结授权' : '允许群聊定时总结', `grantdue:${row.id}`)],
     [button('设置贡献额度', `budget:${row.id}`)], [button('设置 GitHub 用户名', `github:${row.id}`)]
   ], 'pool');
 }
@@ -145,7 +146,8 @@ async function groupMenu(context, action: string, key: string) {
     if (!rows.length) rows.push([button('添加自有 API Key', 'add')]);
     rows.push([button(schedule?.use_pool ? '关闭定时贡献备用' : '允许定时贡献备用', `${schedule?.use_pool ? 'gp0' : 'gp1'}:${key}`)]);
     await setSession(env, actor, 'select-group-key', { key, ticket });
-    return screen(context, '定时总结 · 选择本群可使用的自有 API。自定义中转站仅用于个人手动摘要。', rows, `ga:${key}`);
+    const availability = schedule?.use_pool && !await scheduledPoolAvailable(env, key) ? `\n${noScheduledContribution}` : '';
+    return screen(context, `定时总结 · 选择本群可使用的自有 API。\n贡献备用只使用贡献者已授权的 API。${availability}`, rows, `ga:${key}`);
   }
   if (action === 'geq') return screen(context, '开启定时总结后，群聊正文会暂存，并发送给选定的模型服务商用于总结。', [[button('确认开启', `ge1:${key}`)]], `g:${key}`);
   const schedule = await one(env, 'SELECT * FROM schedules WHERE chat=?', key);
@@ -154,6 +156,9 @@ async function groupMenu(context, action: string, key: string) {
   if (schedule?.credential && schedule.owner !== actor && action !== 'ge0') return screen(context, '此任务绑定了另一位管理员的 API。请绑定自己的 API 后再修改，也可以直接暂停。', [], `g:${key}`);
   if (changes.active === 1 && ((!schedule?.credential || schedule.owner !== actor) && !(schedule?.use_pool && config.groupPool))) {
     return screen(context, '请先绑定你的 API，或允许低密度时使用贡献 API。', [], `g:${key}`);
+  }
+  if (changes.active === 1 && !schedule?.credential && !await scheduledPoolAvailable(env, key)) {
+    return screen(context, noScheduledContribution, [], `gk:${key}`);
   }
   if (changes.active === 1 && !schedule?.active) {
     const policy = await one(env, 'SELECT pool_disabled,present,blocked FROM chats WHERE id=?', key);
@@ -166,7 +171,7 @@ async function groupMenu(context, action: string, key: string) {
 }
 
 const groupRoutes = new Set(['g', 'ga', 'gm', 'gm0', 'gm1', 'gm2', 'gi', 'gd', 'gz', 'gk', 'geq', 'ge1', 'ge0', 'gp1', 'gp0']);
-const keyRoutes = new Set(['key', 'default', 'del', 'delok', 'share', 'startshare', 'stop', 'github']);
+const keyRoutes = new Set(['key', 'default', 'del', 'delok', 'share', 'startshare', 'stop', 'github', 'grantdue', 'grantdue0', 'grantdue1']);
 
 export async function menu(context, data: string) {
   const [action, value = ''] = data.split(':');
@@ -180,7 +185,7 @@ export async function menu(context, data: string) {
   if (action === 'wall') return wall(context, value);
   if (action === 'shared') return sharedPool(context);
   if (action === 'poolselect') return poolSelection(context, value || 'private');
-  if (['models', 'modelinput', 'modelpick', 'keyheaders'].includes(action)) return credentialModelMenu(context, action, value);
+  if (['models', 'modelinput', 'modelpick', 'keyheaders', 'keymedia', 'keyvision', 'keyvisionoff', 'keyaudio', 'keyaudiooff'].includes(action)) return credentialModelMenu(context, action, value);
   if (isBudgetRoute(action)) return budgetMenu(context, action, value);
   if (action === 'prompt') return promptPage(context);
   if (action === 'promptedit') return prompt(context, 'summary-prompt', null, `发送新的摘要提示词（最多 ${botPolicy(env).promptChars} 字符）。`, 'prompt');
@@ -217,6 +222,15 @@ export async function menu(context, data: string) {
     return credentialList(context, 'keys', '0');
   }
   if (row.provider === 'custom') return screen(context, '自定义中转站仅供个人手动摘要使用。', [], `key:${row.id}`);
+  if (action === 'grantdue') return screen(context, `允许后，启用了贡献备用的群可以用这把 API 做定时总结，调用仍计入你的贡献额度。当前 · ${row.scheduled_sharing ? '已允许' : '未允许'}`, [
+    [button(row.scheduled_sharing ? '确认关闭授权' : '确认允许', `grantdue${row.scheduled_sharing ? 0 : 1}:${row.id}`)]
+  ], `share:${row.id}`);
+  if (action === 'grantdue0' || action === 'grantdue1') {
+    const enabled = Number(action === 'grantdue1');
+    await run(env, 'UPDATE credentials SET scheduled_sharing=?,version=version+1 WHERE owner=? AND id=? AND scheduled_sharing<>?', enabled, actor, row.id, enabled);
+    const current = await keyFor(context, row.id);
+    return current ? shareDetails(context, current) : credentialList(context, 'pool', '0');
+  }
   if (action === 'github') return prompt(context, 'github', { key: value }, '发送希望在贡献墙公开显示的 GitHub 用户名。发送「取消署名」隐藏账号。', `share:${value}`);
   if (action === 'startshare' || action === 'stop') {
     const sharing = Number(action === 'startshare');
@@ -235,7 +249,7 @@ export async function handleInput(context, text: string, fallback?: () => Promis
   if (isFeedbackView(session.view)) return openFeedback(context);
   if (isAdminInput(session.view)) return adminInput(context, session, text);
   if (isBudgetInput(session.view)) return budgetInput(context, session, text);
-  if (session.view === 'credential-model-input') return credentialModelInput(context, session, text);
+  if (session.view === 'credential-model-input' || session.view === 'credential-media-input') return credentialModelInput(context, session, text);
   if (session.view === 'summary-prompt') {
     const value = text.trim();
     const max = botPolicy(env).promptChars;

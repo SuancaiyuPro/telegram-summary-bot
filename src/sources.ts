@@ -2,6 +2,7 @@ import { articleReference, boundedBody, readArticle } from './articles.ts';
 import { clip, telegram } from './telegram.ts';
 import { reserveWorkersAi, workersAiEnabled } from './workers-ai.ts';
 import { botPolicy } from './policy.ts';
+import { extractPersonalMedia, isSummaryRetryable, modelMessage, personalMediaCredential } from './models.ts';
 
 const mib = 1024 * 1024;
 const fileLimitKeys = { text: 'textMb', document: 'documentMb', audio: 'audioMb', image: 'imageMb' } as const;
@@ -64,7 +65,14 @@ function bodyOf(message, maxImageMb: number): Material {
     return { ...base, article: undefined, attachment: cover, type: '视频预览', notes: [cover ? '视频仅根据封面或缩略图及附言总结。' : 'Telegram 未提供视频封面或缩略图。'] };
   }
   const audio = message.voice ?? message.audio;
-  if (audio) return { ...base, attachment: file(audio, 'audio', 'audio', ''), type: message.voice ? '语音' : '音频' };
+  if (audio) {
+    const mime = typeof audio.mime_type === 'string' ? audio.mime_type.split(';')[0].toLowerCase() : '';
+    const extension = /\.(flac|mp3|mp4|m4a|mpeg|mpga|ogg|wav|webm)$/i.exec(audio.file_name ?? '')?.[1]?.toLowerCase() ??
+      ({ 'audio/ogg': 'ogg', 'audio/mpeg': 'mp3', 'audio/mp4': 'm4a', 'audio/flac': 'flac', 'audio/wav': 'wav', 'audio/webm': 'webm' })[mime] ??
+      (message.voice ? 'ogg' : 'mp3');
+    const safeMime = /^[a-z0-9-]+\/[a-z0-9.+-]+$/.test(mime) ? mime : message.voice ? 'audio/ogg' : 'audio/mpeg';
+    return { ...base, attachment: file(audio, 'audio', `audio.${extension}`, safeMime), type: message.voice ? '语音' : '音频' };
+  }
   if (message.document) {
     const attachment = document(message.document);
     return { ...base, attachment, type: '文件', notes: attachment ? [] : ['暂时无法读取这个文件格式。'] };
@@ -146,14 +154,17 @@ function base64(bytes: ArrayBuffer) {
   return chunks.join('');
 }
 
-async function attachmentText(env, attachment: Attachment, sharedMediaBlock: string | null, chat?: string) {
+async function attachmentText(env, attachment: Attachment, sharedMediaBlock: string | null, chat?: string, personal = null) {
   const policy = botPolicy(env);
   if (!policy[fileSwitchKeys[attachment.kind]]) throw new SourceError('管理员已暂停这个类型的附件解析。');
-  if (attachment.kind !== 'text' && sharedMediaBlock) throw new SourceError(`共享内容解析已跳过。${sharedMediaBlock}如有附言，仍可总结附言。`);
+  if (!personal && attachment.kind !== 'text' && sharedMediaBlock) throw new SourceError(`共享内容解析已跳过。${sharedMediaBlock}如有附言，仍可总结附言。`);
   if (attachment.kind === 'audio' && (!Number.isFinite(attachment.duration) || attachment.duration < 0 || attachment.duration > policy.audioMinutes * 60)) {
     throw new SourceError(`语音或音频须有可用时长，最长支持 ${policy.audioMinutes} 分钟。`);
   }
   const bytes = await download(env, attachment);
+  if (personal) return extractPersonalMedia(env, personal, attachment.kind === 'audio'
+    ? { kind: 'audio', bytes, mime: attachment.mime, name: attachment.name }
+    : { kind: 'image', dataUrl: `data:${attachment.mime};base64,${base64(bytes)}` });
   if (attachment.kind === 'text') return decodeText(bytes, policy.maxInput);
   if (attachment.kind === 'document') {
     if (typeof env.AI?.toMarkdown !== 'function') throw new Error('document_converter_unavailable');
@@ -175,28 +186,38 @@ async function attachmentText(env, attachment: Attachment, sharedMediaBlock: str
   return result?.choices?.[0]?.message?.content ?? result?.response;
 }
 
-export async function readMaterial(env, source: Material, sharedMediaBlock: string | null, chat?: string) {
+export async function readMaterial(env, source: Material, sharedMediaBlock: string | null, chat?: string, personalOwner?: string) {
   const policy = botPolicy(env);
   const notes = [...source.notes];
   const parts = [];
+  let retryable = false;
+  let personalCredential: string | undefined;
   if (source.text && !source.article?.only) parts.push(source.text);
   if (source.article) {
     let article = '';
-    if (source.article.url && policy.web) article = await readArticle(source.article.url, policy.webKb * 1024).catch(() => '');
+    if (source.article.url && policy.web) {
+      try { article = await readArticle(source.article.url, policy.webKb * 1024); }
+      catch (error) { retryable = isSummaryRetryable(error); }
+    }
     if (article.trim()) parts.push(`网页正文：\n${article.trim()}`);
     else notes.push(!policy.web ? '管理员已暂停读取网页。' : source.article.url ? '无法读取网页正文。' : '未找到可读取的公开 HTTPS 原文地址。');
   }
   if (source.attachment) {
+    const kind = source.attachment.kind;
+    const personal = personalOwner && (kind === 'audio' || kind === 'image') && policy[fileSwitchKeys[kind]]
+      ? await personalMediaCredential(env, personalOwner, kind) : null;
+    personalCredential = personal?.row.id;
     try {
-      const extracted = await attachmentText(env, source.attachment, sharedMediaBlock, chat);
+      const extracted = await attachmentText(env, source.attachment, sharedMediaBlock, chat, personal);
       if (typeof extracted === 'string' && extracted.trim()) parts.push(extracted.trim());
       else notes.push('附件中未提取到可读内容。');
     } catch (error) {
-      notes.push(error instanceof SourceError ? error.message : '附件暂时无法读取或解析。');
+      retryable ||= isSummaryRetryable(error);
+      notes.push(error instanceof SourceError ? error.message : personal ? `自有 API 解析附件失败。${modelMessage(error)}` : '附件暂时无法读取或解析。');
     }
   }
   const combined = parts.join('\n\n');
   const text = clip(combined, policy.maxInput);
   if (combined.length > text.length) notes.push(`资料较长，本次仅总结前 ${policy.maxInput} 个字符。`);
-  return { text, notes };
+  return { text, notes, retryable, personalCredential };
 }

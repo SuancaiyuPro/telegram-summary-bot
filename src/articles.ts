@@ -104,6 +104,7 @@ export async function readArticle(value: string, limit = pageLimit) {
     const type = mime.split(';')[0].trim().toLowerCase();
     if (!response.ok || !['text/html', 'application/xhtml+xml', 'text/plain'].includes(type)) {
       await response.body?.cancel();
+      if ([408, 429, 502, 503, 504].includes(response.status)) throw Object.assign(new Error('article_temporarily_unavailable'), { code: response.status });
       return '';
     }
     const bytes = await boundedBody(response, limit, new Error('article_size_limit'));

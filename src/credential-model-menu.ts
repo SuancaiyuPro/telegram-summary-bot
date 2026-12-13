@@ -15,7 +15,7 @@ export async function credentialDetails(context, row, notice = '') {
   const info = await storedCredential(env, row);
   const [balance, use] = await Promise.all([quotaLabel(env, row), one(env, 'SELECT * FROM usage_totals WHERE credential=?', row.id)]);
   const rows = [[button('模型列表', `models:${row.id}`), button('输入模型 ID', `modelinput:${row.id}`)]];
-  rows.push([button('自定义请求头', `keyheaders:${row.id}`)]);
+  rows.push([button('自定义请求头', `keyheaders:${row.id}`), button('自有附件解析', `keymedia:${row.id}`)]);
   if (!row.preferred) rows.push([button('设为默认 API', `default:${row.id}`)]);
   if (row.provider !== 'custom') rows.push([button('设置贡献', `share:${row.id}`)]);
   rows.push([button('移除 API Key', `del:${row.id}`)]);
@@ -55,6 +55,22 @@ function modelPrompt(context, row, retry = false) {
   return prompt(context, 'credential-model-input', { key: row.id, version: row.version }, text, `key:${row.id}`);
 }
 
+async function mediaPage(context, row, notice = '') {
+  const info = await storedCredential(context.env, row);
+  const rows = [
+    [button('设置图片模型', `keyvision:${row.id}`), button('设置语音转写模型', `keyaudio:${row.id}`)]
+  ];
+  if (info.visionModel) rows.push([button('停用图片识别', `keyvisionoff:${row.id}`)]);
+  if (info.transcriptionModel) rows.push([button('停用语音转写', `keyaudiooff:${row.id}`)]);
+  return screen(context, `${notice ? `${notice}\n\n` : ''}自有附件解析\n图片模型 · ${info.visionModel ?? '未配置'}\n语音模型 · ${info.transcriptionModel ?? '未配置'}\n将这把 API 设为默认后，支持的附件会用它解析并总结，消耗你的 API 额度。`, rows, `key:${row.id}`);
+}
+
+function mediaPrompt(context, row, field, retry = false) {
+  const hint = field === 'visionModel' ? '输入支持图片输入的模型 ID。' : '输入支持音频转写的模型 ID，例如 whisper-1。服务商需支持 audio/transcriptions。';
+  return prompt(context, 'credential-media-input', { key: row.id, version: row.version, field },
+    retry ? `模型 ID 无效，请重新输入。\n${hint}` : hint, `keymedia:${row.id}`);
+}
+
 export async function credentialModelMenu(context, action: string, value: string) {
   const [key, choice] = value.split('.');
   if (action === 'modelpick') {
@@ -66,6 +82,13 @@ export async function credentialModelMenu(context, action: string, value: string
   const row = await keyFor(context, key);
   if (!row) return modelExpired(context);
   if (action === 'keyheaders') return screen(context, '自定义请求头\n打开安全表单，可以替换这把 API 的请求头。', [[await formButton(context.env, context.actor, key)]], `key:${key}`);
+  if (action === 'keymedia') return mediaPage(context, row);
+  if (action === 'keyvision' || action === 'keyaudio') return mediaPrompt(context, row, action === 'keyvision' ? 'visionModel' : 'transcriptionModel');
+  if (action === 'keyvisionoff' || action === 'keyaudiooff') {
+    const field = action === 'keyvisionoff' ? 'visionModel' : 'transcriptionModel';
+    if (!await setCredentialModel(context.env, row, null, field)) return modelExpired(context);
+    return mediaPage(context, await keyFor(context, row.id) ?? row, '已停用。');
+  }
   return action === 'models' ? listModels(context, row, pageNumber(choice)) : modelPrompt(context, row);
 }
 
@@ -77,6 +100,12 @@ export async function credentialModelInput(context, session, text: string) {
   const row = await keyFor(context, session.data.key);
   if (!row || row.version !== session.data.version) return modelExpired(context);
   const model = text?.trim();
+  if (session.view === 'credential-media-input') {
+    const field = session.data.field;
+    if (!['visionModel', 'transcriptionModel'].includes(field)) return modelExpired(context);
+    if (!model || !await setCredentialModel(context.env, row, model, field)) return mediaPrompt(context, row, field, true);
+    return mediaPage(context, await keyFor(context, row.id) ?? row, '已保存附件模型。');
+  }
   if (!model || !modelIdPattern.test(model) || !await setCredentialModel(context.env, row, model)) {
     return session.view === 'credential-model-input' ? modelPrompt(context, row, true) : modelExpired(context);
   }

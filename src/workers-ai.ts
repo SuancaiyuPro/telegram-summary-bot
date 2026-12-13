@@ -29,15 +29,16 @@ export async function reserveWorkersAi(env, reservation: number, chat?: string, 
   return changed(accepted);
 }
 
-export async function summarizeWithWorkersAi(env, messages, chat?: string, now = Date.now()) {
+export async function summarizeWithWorkersAi(env, messages, chat?: string, now = Date.now(), onError?: (error: unknown) => void) {
   if (!await reserveWorkersAi(env, estimateWorkersAi(messages), chat, now)) return null;
   try {
     const result = await env.AI.run(model, { messages, max_completion_tokens: maxOutput, stream: false,
       temperature: 0.2, chat_template_kwargs: { enable_thinking: false } });
     const output = result.choices?.[0]?.message?.content ?? result.response;
     return typeof output === 'string' && output.trim() ? output.trim() : null;
-  } catch {
+  } catch (error) {
     // Keep the reservation when upstream consumption is unknown.
+    onError?.(error);
     return null;
   }
 }

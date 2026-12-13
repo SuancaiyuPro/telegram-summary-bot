@@ -1,10 +1,11 @@
 import { openSeal, seal, utf8, id } from './security.ts';
 import { all, changed, chatTag, identifyChat, identityOf, one, run, stmt } from './storage.ts';
 import { adminOf, botAdminStatus, botReadsGroupMessages, clip, escape, replyOptions, send, size } from './telegram.ts';
-import { modelMessage, summarize } from './models.ts';
+import { isSummaryRetryable, modelMessage, summarize } from './models.ts';
 import { readMaterial, type Material } from './sources.ts';
 import { finishProcessingNotice, startProcessingNotice } from './processing-notices.ts';
 import { botPolicy, groupPolicy, scheduleInterval, type BotPolicy } from './policy.ts';
+import { retryMarkup } from './summary-retries.ts';
 
 const minute = 60000;
 const hour = 60 * minute;
@@ -144,7 +145,17 @@ export function summaryReplyOptions(message, command = false) {
   return replyOptions(message, target ?? null);
 }
 
-export async function manualSummary(env, owner: string, message, source: Material | null, chat?: string, command = false, hasNotice = false) {
+type ManualSummaryState = {
+  command?: boolean;
+  hasNotice?: boolean;
+  retried?: boolean;
+  active?: () => Promise<boolean>;
+  onNotice?: (noticeId: string) => Promise<unknown>;
+};
+
+export async function manualSummary(env, owner: string, message, source: Material | null, chat?: string, {
+  command = false, hasNotice = false, retried = false, active, onNotice
+}: ManualSummaryState = {}) {
   const to = String(message.chat.id);
   const reply = summaryReplyOptions(message, command);
   const config = botPolicy(env);
@@ -161,17 +172,23 @@ export async function manualSummary(env, owner: string, message, source: Materia
   let options: typeof reply & { parse_mode?: 'HTML' } = reply;
   let notes: string[] = [];
   let poolBlock: string | null = null;
+  let retryable = false;
+  let partial = false;
   try {
     const policy = chat ? await one(env, 'SELECT blocked,present,pool_disabled,full_read_since,member_api_mode FROM chats WHERE id=?', chat) : null;
     if (chat && (!policy?.present || policy.blocked)) return;
     if (config.notice && !hasNotice) notice = await startProcessingNotice(env, message, '正在处理中…', reply).catch(() => null);
+    if (notice && onNotice) await onNotice(notice.id).catch(() => {});
     const original = message.reply_to_message;
     const sameGroupQuote = Boolean(source.attachment && source.attachment.kind !== 'text' && !message.external_reply &&
       original?.chat?.id === message.chat.id && !original.has_protected_content && !original.chat.has_protected_content);
     const sharing = chat ? await groupSharingStatus(env, chat, to, policy, { supplied: size(source.text), now, sameGroupQuote }) : null;
     poolBlock = sharing ? sharing.poolBlock : config.privatePool ? null : '管理员已关闭私聊使用贡献 API。';
-    const material = await readMaterial(env, source, sharing ? sharing.mediaBlock : poolBlock, chat);
+    const protectedMedia = message.has_protected_content || message.chat.has_protected_content ||
+      original?.has_protected_content || original?.chat?.has_protected_content;
+    const material = await readMaterial(env, source, sharing ? sharing.mediaBlock : poolBlock, chat, protectedMedia ? undefined : owner);
     const { text } = material;
+    retryable = material.retryable;
     notes = material.notes;
     if (!text.trim()) {
       answer = notes.join('\n') || '这条消息没有可读取的内容，请转发完整正文或附件。';
@@ -182,18 +199,22 @@ export async function manualSummary(env, owner: string, message, source: Materia
       if (chat && !poolBlock && await dense(env, chat, now - groupConfig.densityWindow * minute, now + 1000, size(text), groupConfig)) {
         poolBlock = densityBlock;
       }
-      const allowPool = !poolBlock;
-      const output = await summarize(env, { owner, credential: 'auto', allowPool, chat, text: redact(text), kind: 'single' });
+      const allowPool = !poolBlock && !material.personalCredential;
+      const output = await summarize(env, { owner, credential: material.personalCredential ?? 'auto', allowPool, chat, text: redact(text), kind: 'single' });
       const suffix = notes.length ? `\n\n${notes.map(escape).join('\n')}` : '';
       answer = `${renderSingle(output, config.maxOutput, config.foldAfter)}${suffix}`;
       options = { ...reply, parse_mode: 'HTML' };
+      partial = retryable;
     }
   } catch (error) {
+    retryable ||= isSummaryRetryable(error);
     const lines = notes.length ? notes : error?.code === 'own_key' && poolBlock ? [poolBlock] : [];
     answer = [modelMessage(error), ...lines].join('\n');
   }
   try {
-    return await send(env, to, answer, options);
+    if (active && !await active()) return;
+    const retry = retryable && !retried ? await retryMarkup(env, owner, message, source, command).catch(() => ({})) : {};
+    return await send(env, to, answer + (partial && 'reply_markup' in retry ? '\n\n部分内容暂未读取，可重试。' : ''), { ...options, ...retry });
   } finally {
     if (notice) await finishProcessingNotice(env, notice).catch(() => {});
   }
