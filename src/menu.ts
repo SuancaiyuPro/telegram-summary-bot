@@ -12,6 +12,7 @@ import { botPolicy, groupPolicy, scheduleInterval } from './policy.ts';
 import { budgetInput, budgetKeepsSession, budgetMenu, contributionUsage, isBudgetInput, isBudgetRoute } from './contribution-menu.ts';
 import { credentialDetails, credentialModelInput, credentialModelMenu, keyFor, keyLabel } from './credential-model-menu.ts';
 import { isFeedbackView, openFeedback, submitFeedback } from './feedback.ts';
+import { poolSelection, selectPoolSource } from './pool-selection.ts';
 
 const pageSize = 6;
 
@@ -60,7 +61,7 @@ async function sharedPool(context) {
   if (workersAiEnabled(context.env)) sources.unshift('Workers AI · 内置免费份额');
   const config = botPolicy(context.env);
   const summary = !config.enabled ? '管理员已暂停贡献池调用。' : sources.length ? sources.join('\n') : '暂无已启用的共享来源。';
-  return screen(context, `共享贡献 API\n\n${summary}\n\n没有自有 Key 时，机器人会按群聊权限和剩余额度自动选用。`, [], 'pool');
+  return screen(context, `共享贡献 API\n\n${summary}\n\n自动选择时，已有自有 Key 会优先使用。`, [[button('选择私聊贡献 API', 'poolselect:private')]], 'pool');
 }
 
 async function promptPage(context, notice = '') {
@@ -102,8 +103,7 @@ async function groupPage(context, key: string, group) {
   const zone = row?.zone ?? defaultZone;
   return screen(context, `${group.title}\n定时总结：${!config.enabled || !config.schedules ? '全局已暂停' : row?.active ? '已开启' : '未开启'}\n时间：${time} · ${zone}\n自有 API：${credential}\n本群允许使用贡献 API：${!config.groupPool ? '当前群聊规则已关闭' : row?.use_pool ? '是' : '否'}`, [
     [button('设置间隔', `gi:${key}`), button('设置每日时间', `gd:${key}`)],
-    [button('设置时区', `gz:${key}`), button('绑定我的 API', `gk:${key}`)],
-    [button(row?.use_pool ? '关闭贡献 API' : '允许贡献 API', `${row?.use_pool ? 'gp0' : 'gp1'}:${key}`)],
+    [button('设置时区', `gz:${key}`), button('本群 API 管理', `ga:${key}`)],
     [button(row?.active ? '暂停总结' : '开启总结', `${row?.active ? 'ge0' : 'geq'}:${key}`)]
   ], 'groups');
 }
@@ -114,20 +114,38 @@ async function groupMenu(context, action: string, key: string) {
   if (!group) return screen(context, '你和机器人都需要保有此群管理员权限。', [], 'groups');
   const { effective: config } = await groupPolicy(env, key);
   if (action === 'g') return groupPage(context, key, group);
+  if (action === 'ga') return screen(context, `${group.title} · 本群 API 管理`, [
+    [button('定时总结', `gk:${key}`)],
+    [button('群成员使用 API', `gm:${key}`)],
+    [button('贡献 API', `poolselect:${key}`)]
+  ], `g:${key}`);
+  if (['gm', 'gm0', 'gm1', 'gm2'].includes(action)) {
+    const modes = { gm0: 'auto', gm1: 'personal', gm2: 'shared' };
+    if (action !== 'gm') await run(env, 'UPDATE chats SET member_api_mode=? WHERE id=? AND blocked=0 AND present=1', modes[action], key);
+    const mode = (await one(env, 'SELECT member_api_mode FROM chats WHERE id=?', key))?.member_api_mode ?? 'auto';
+    const labels = { auto: '自有优先，符合条件时使用贡献 API', personal: '仅使用成员自己的 API', shared: '优先使用贡献 API，受限时使用成员自己的 API' };
+    return screen(context, `群成员使用 API\n当前 · ${labels[mode]}`, [
+      [button('自动 · 自有优先', `gm0:${key}`)],
+      [button('使用用户自己添加的 API', `gm1:${key}`)],
+      [button('使用贡献 API', `gm2:${key}`)]
+    ], `ga:${key}`);
+  }
   if (action === 'gi' || action === 'gd' || action === 'gz') {
     const messages = { gi: `发送总结间隔的分钟数，例如 ${scheduleInterval(120, config)}。范围 ${config.scheduleMin}–${config.scheduleMax} 分钟。`, gd: '发送每日总结时间，格式 HH:MM，例如 21:30。', gz: '发送 IANA 时区，例如 Asia/Shanghai 或 Asia/Tokyo。' };
     return prompt(context, action, { key }, messages[action], `g:${key}`);
   }
   if (action === 'gk') {
     const own = await all(env, "SELECT * FROM credentials WHERE owner=? AND provider<>'custom' ORDER BY preferred DESC, rowid", actor);
+    const schedule = await one(env, 'SELECT owner,credential,use_pool FROM schedules WHERE chat=?', key);
     const ticket = id().slice(0, 12);
     const rows = await Promise.all(own.map(async row => {
       const info = await storedCredential(env, row);
       return [button(`${providers[row.provider].label}${info.label ? ` · ${keyLabel(info)}` : ''}`, `gkv:${ticket}.${row.id}`)];
     }));
-    if (!rows.length) return screen(context, '请先添加一个内置服务商的 API Key。群聊定时摘要仅支持内置服务商。', [[button('添加 API Key', 'add')]], `g:${key}`);
+    if (!rows.length) rows.push([button('添加自有 API Key', 'add')]);
+    rows.push([button(schedule?.use_pool ? '关闭定时贡献备用' : '允许定时贡献备用', `${schedule?.use_pool ? 'gp0' : 'gp1'}:${key}`)]);
     await setSession(env, actor, 'select-group-key', { key, ticket });
-    return screen(context, '选择授权给此群定时总结的自有 API。', rows, `g:${key}`);
+    return screen(context, '定时总结 · 选择本群可使用的自有 API。自定义中转站仅用于个人手动摘要。', rows, `ga:${key}`);
   }
   if (action === 'geq') return screen(context, '开启定时总结后，群聊正文会暂存，并发送给选定的模型服务商用于总结。', [[button('确认开启', `ge1:${key}`)]], `g:${key}`);
   const schedule = await one(env, 'SELECT * FROM schedules WHERE chat=?', key);
@@ -143,23 +161,26 @@ async function groupMenu(context, action: string, key: string) {
     await send(env, group.id, '本群已开启定时总结。后续收到的群聊文字会加密暂存，并在生成摘要时交给所选模型服务商处理。群管理员可在私聊菜单暂停。');
   }
   if (Object.entries(changes).some(([field, setting]) => schedule?.[field] !== setting)) await configure(env, key, action === 'ge0' ? (schedule?.owner ?? actor) : actor, changes);
+  if (action === 'gp0' || action === 'gp1') return groupMenu(context, 'gk', key);
   return groupPage(context, key, group);
 }
 
-const groupRoutes = new Set(['g', 'gi', 'gd', 'gz', 'gk', 'geq', 'ge1', 'ge0', 'gp1', 'gp0']);
+const groupRoutes = new Set(['g', 'ga', 'gm', 'gm0', 'gm1', 'gm2', 'gi', 'gd', 'gz', 'gk', 'geq', 'ge1', 'ge0', 'gp1', 'gp0']);
 const keyRoutes = new Set(['key', 'default', 'del', 'delok', 'share', 'startshare', 'stop', 'github']);
 
 export async function menu(context, data: string) {
   const [action, value = ''] = data.split(':');
   const { env, actor } = context;
   if (action === 'fbsend') return submitFeedback(context, value);
+  if (action === 'poolpick') return selectPoolSource(context, value);
   if (action !== 'gkv' && action !== 'modelpick' && !budgetKeepsSession(action)) await run(env, 'DELETE FROM sessions WHERE owner=?', actor);
   if (action === 'home') return home(context);
   if (action === 'feedback') return openFeedback(context);
   if (action === 'keys' || action === 'pool') return credentialList(context, action, value);
   if (action === 'wall') return wall(context, value);
   if (action === 'shared') return sharedPool(context);
-  if (['models', 'modelinput', 'modelpick'].includes(action)) return credentialModelMenu(context, action, value);
+  if (action === 'poolselect') return poolSelection(context, value || 'private');
+  if (['models', 'modelinput', 'modelpick', 'keyheaders'].includes(action)) return credentialModelMenu(context, action, value);
   if (isBudgetRoute(action)) return budgetMenu(context, action, value);
   if (action === 'prompt') return promptPage(context);
   if (action === 'promptedit') return prompt(context, 'summary-prompt', null, `发送新的摘要提示词（最多 ${botPolicy(env).promptChars} 字符）。`, 'prompt');

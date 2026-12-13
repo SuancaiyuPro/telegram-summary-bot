@@ -5,6 +5,7 @@ import { one, setSession, takeSession } from './storage.ts';
 import { redact } from './summaries.ts';
 import { button, clip } from './telegram.ts';
 import { pageNumber, prompt, screen } from './ui.ts';
+import { formButton } from './intake.ts';
 
 export const keyFor = ({ env, actor }, key: string) => one(env, 'SELECT * FROM credentials WHERE id=? AND owner=?', key, actor);
 export const keyLabel = info => clip(redact(info.label), 28);
@@ -14,6 +15,7 @@ export async function credentialDetails(context, row, notice = '') {
   const info = await storedCredential(env, row);
   const [balance, use] = await Promise.all([quotaLabel(env, row), one(env, 'SELECT * FROM usage_totals WHERE credential=?', row.id)]);
   const rows = [[button('模型列表', `models:${row.id}`), button('输入模型 ID', `modelinput:${row.id}`)]];
+  rows.push([button('自定义请求头', `keyheaders:${row.id}`)]);
   if (!row.preferred) rows.push([button('设为默认 API', `default:${row.id}`)]);
   if (row.provider !== 'custom') rows.push([button('设置贡献', `share:${row.id}`)]);
   rows.push([button('移除 API Key', `del:${row.id}`)]);
@@ -63,6 +65,7 @@ export async function credentialModelMenu(context, action: string, value: string
   }
   const row = await keyFor(context, key);
   if (!row) return modelExpired(context);
+  if (action === 'keyheaders') return screen(context, '自定义请求头\n打开安全表单，可以替换这把 API 的请求头。', [[await formButton(context.env, context.actor, key)]], `key:${key}`);
   return action === 'models' ? listModels(context, row, pageNumber(choice)) : modelPrompt(context, row);
 }
 

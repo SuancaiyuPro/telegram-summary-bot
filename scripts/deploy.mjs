@@ -35,6 +35,8 @@ if (!production) writeFileSync(config, JSON.stringify({
   compatibility_flags: ['fetch_redirect_error', 'global_fetch_strictly_public'],
   keep_vars: true, observability: { enabled: false }, vars,
   triggers: { crons: ['* * * * *'] },
+  durable_objects: { bindings: [{ name: 'SUMMARY_DISPATCH', class_name: 'SummaryDispatcher' }] },
+  migrations: [{ tag: 'summary-dispatch-v1', new_sqlite_classes: ['SummaryDispatcher'] }],
   d1_databases: [{ binding: 'DB', database_name: SUMMARY_D1_NAME, database_id: SUMMARY_D1_ID, migrations_dir: 'migrations' }]
 }, null, 2), { flag: 'wx' });
 

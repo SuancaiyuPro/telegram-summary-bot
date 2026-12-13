@@ -106,6 +106,7 @@ export async function groupSharingStatus(env, chat: string, to: string, group, {
   if (group.blocked) poolBlock = '该群已被机器人管理员禁用。';
   else if (!group.present) poolBlock = '机器人当前不在该群。';
   else if (!config.enabled || !config.groupSummary) poolBlock = '群聊手动摘要已暂停。';
+  else if (group.member_api_mode === 'personal') poolBlock = '本群手动总结已设置为仅使用自有 API。';
   else if (group.pool_disabled) poolBlock = '本群的贡献 API 已关闭。';
   else if (!config.groupPool) poolBlock = overrides.groupPool === 0 ? '本群规则关闭了群聊贡献 API。' : '管理员已全局关闭群聊贡献 API。';
   else if (role === 'unverified') poolBlock = '暂时无法向 Telegram 核实机器人管理员身份，请稍后重试。';
@@ -136,9 +137,16 @@ export function renderSingle(text: string, maxOutput = 500, foldAfter = 25) {
   return foldAfter > 0 && size(limited) > foldAfter ? `<blockquote expandable>${safe}</blockquote>` : safe;
 }
 
-export async function manualSummary(env, owner: string, message, source: Material | null, chat?: string) {
+export function summaryReplyOptions(message, command = false) {
+  if (!command) return replyOptions(message);
+  const original = message.reply_to_message;
+  const target = original?.chat?.id === message.chat.id ? original.message_id : null;
+  return replyOptions(message, target ?? null);
+}
+
+export async function manualSummary(env, owner: string, message, source: Material | null, chat?: string, command = false, hasNotice = false) {
   const to = String(message.chat.id);
-  const reply = replyOptions(message);
+  const reply = summaryReplyOptions(message, command);
   const config = botPolicy(env);
   if (!config.enabled) return send(env, to, '管理员已暂停机器人服务。', reply);
   if (!(chat ? config.groupSummary : config.privateSummary)) return send(env, to, `管理员已暂停${chat ? '群聊' : '私聊'}手动摘要。`, reply);
@@ -154,9 +162,9 @@ export async function manualSummary(env, owner: string, message, source: Materia
   let notes: string[] = [];
   let poolBlock: string | null = null;
   try {
-    const policy = chat ? await one(env, 'SELECT blocked,present,pool_disabled,full_read_since FROM chats WHERE id=?', chat) : null;
+    const policy = chat ? await one(env, 'SELECT blocked,present,pool_disabled,full_read_since,member_api_mode FROM chats WHERE id=?', chat) : null;
     if (chat && (!policy?.present || policy.blocked)) return;
-    if (config.notice) notice = await startProcessingNotice(env, message).catch(() => null);
+    if (config.notice && !hasNotice) notice = await startProcessingNotice(env, message, '正在处理中…', reply).catch(() => null);
     const original = message.reply_to_message;
     const sameGroupQuote = Boolean(source.attachment && source.attachment.kind !== 'text' && !message.external_reply &&
       original?.chat?.id === message.chat.id && !original.has_protected_content && !original.chat.has_protected_content);

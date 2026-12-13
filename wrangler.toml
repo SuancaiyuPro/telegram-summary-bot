@@ -22,6 +22,14 @@ binding = "AI"
 [triggers]
 crons = ["* * * * *"]
 
+[[durable_objects.bindings]]
+name = "SUMMARY_DISPATCH"
+class_name = "SummaryDispatcher"
+
+[[migrations]]
+tag = "summary-dispatch-v1"
+new_sqlite_classes = ["SummaryDispatcher"]
+
 [[d1_databases]]
 binding = "DB"
 database_name = "telegram-summary-bot-data"
