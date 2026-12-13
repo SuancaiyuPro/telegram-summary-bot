@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import worker from '../src/worker.ts';
+import worker, { SummaryDispatcher } from '../src/worker.ts';
 import { id, openSeal, seal, tag } from '../src/security.ts';
 import { chatTag, identifyChat, rememberPerson } from '../src/storage.ts';
 import { budgetWindow, reserve, summarize } from '../src/models.ts';
@@ -14,7 +14,7 @@ import { defaultSummaryPrompt } from '../src/prompts.ts';
 import { publicArticleUrl, readArticle } from '../src/articles.ts';
 import { summarySource } from '../src/sources.ts';
 
-const migration = ['0001_initial.sql', '0002_webhook_registration.sql', '0003_workers_ai_pool.sql', '0004_summary_prompts.sql', '0005_processing_notices.sql', '0006_bot_policy.sql', '0007_group_policy.sql'].map(name => readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8')).join('\n');
+const migration = ['0001_initial.sql', '0002_webhook_registration.sql', '0003_workers_ai_pool.sql', '0004_summary_prompts.sql', '0005_processing_notices.sql', '0006_bot_policy.sql', '0007_group_policy.sql', '0008_api_and_work_queue.sql'].map(name => readFileSync(new URL(`../migrations/${name}`, import.meta.url), 'utf8')).join('\n');
 const person = { id: 4100000001, first_name: 'Check user', username: 'test_integration_user' };
 const other = { id: 4100000002, first_name: 'Other', username: 'test_other_user' };
 const group = { id: -1004100000003, type: 'supergroup', title: 'Test group identity' };
@@ -70,7 +70,7 @@ function fixture(t) {
     const parsed = new URL(url);
     const method = parsed.pathname.split('/').at(-1);
     const body = options.body && JSON.parse(options.body);
-    const call = { host: parsed.hostname, path: parsed.pathname, method, body, authorization: options.headers?.Authorization,
+    const call = { host: parsed.hostname, path: parsed.pathname, method, body, headers: options.headers, authorization: options.headers?.Authorization,
       geminiKey: options.headers?.['x-goog-api-key'], redirect: options.redirect, cache: options.cache };
     calls.push(call);
     if (pages.has(parsed.href)) {
@@ -328,6 +328,93 @@ test('built-in provider adapters display Kimi balance and select a Gemini text m
   assert.match(app.lastText(), /模型 gemini-flash[\s\S]*按机器人用量统计/);
 });
 
+test('custom API headers are edited by their owner and sent only to the configured upstream', async t => {
+  const app = fixture(t);
+  await addKey(app, person, fakeKey, { provider: 'custom', baseUrl: 'https://relay.example.org/api/v1', model: 'my-model',
+    authMode: 'headers', requestHeaders: 'X-API-Key: {{API_KEY}}\nX-Region: east' });
+  const row = app.row('SELECT * FROM credentials');
+  const bounce = 'https://relay.example.org/api/v1/chat/completions';
+  app.pages.set(bounce, { text: JSON.stringify({ choices: [{ message: { content: `模型试图返回 ${fakeKey}` } }] }) });
+  await app.message(person, '这是需要摘要的正常测试正文，用来检查自定义请求头的发送范围。');
+  assert.equal(app.calls.find(call => call.method === 'completions').headers['x-api-key'], fakeKey);
+  assert.equal(app.calls.find(call => call.method === 'completions').authorization, undefined);
+  assert.match(app.lastText(), /凭据已隐去/);
+  await app.callback(person, `keyheaders:${row.id}`);
+  const token = new URL(app.buttons().find(button => button.web_app).web_app.url).searchParams.get('s');
+  assert.equal((await app.form(other, token, '', { requestHeaders: 'X-Region: west' })).status, 409);
+  assert.equal((await app.form(person, token, '', { requestHeaders: 'Host: other.example.org' })).status, 400);
+  assert.equal((await app.form(person, token, '', { requestHeaders: 'X-Region: west' })).status, 201);
+  await app.message(person, '这段摘要场景也应使用保存后新设置的区域标识，并保留默认鉴权。');
+  const request = app.calls.filter(call => call.method === 'completions').at(-1);
+  assert.equal(request.authorization, `Bearer ${fakeKey}`);
+  assert.equal(request.headers['x-region'], 'west');
+  assert.equal(request.headers['x-api-key'], undefined);
+  assert.doesNotMatch(app.row('SELECT sealed FROM credentials').sealed, /X-Region: west/);
+});
+
+test('a managed group pins a shared API and uses the member API when density blocks sharing', async t => {
+  const app = fixture(t);
+  await addKey(app, person, fakeKey);
+  await addKey(app, other, 'donor-testing-key', { provider: 'openai', model: 'gpt-5-mini', label: 'internal-donor-name' });
+  const donor = app.row("SELECT id FROM credentials WHERE provider='openai'").id;
+  await app.callback(other, `startshare:${donor}`);
+  await app.message(person, '/setup', { chat: group });
+  const chat = await chatTag(app.env, group.id);
+  await app.callback(person, `ga:${chat}`);
+  assert.deepEqual(app.buttons().slice(0, 3).map(button => button.text), ['定时总结', '群成员使用 API', '贡献 API']);
+  await app.callback(person, `poolselect:${chat}`);
+  const donorButton = app.buttons().find(button => button.text.includes('OpenAI'));
+  assert.ok(donorButton && !donorButton.text.includes('internal-donor-name'));
+  await app.callback(person, donorButton.callback_data);
+  await app.callback(person, `gm2:${chat}`);
+  const ask = () => app.message(person, '/sum', { chat: group, reply_to_message: { chat: group, message_id: 24,
+    text: '这是项目组讨论后确认的时间和任务安排，大家决定在下周之前完成验收。' } });
+  await ask();
+  assert.equal(app.calls.filter(call => call.method === 'completions').at(-1).authorization, 'Bearer donor-testing-key');
+  await app.callback(other, `stop:${donor}`);
+  await ask();
+  assert.match(app.lastText(), /指定的贡献 API 当前不可用/);
+  app.database.prepare("INSERT INTO group_policy(group_id,key,value) VALUES(?,'densityChars',20)").run(chat);
+  await ask();
+  assert.equal(app.calls.filter(call => call.method === 'completions').at(-1).authorization, `Bearer ${fakeKey}`);
+});
+
+test('the dispatcher starts rich jobs without cron and updates a waiting notice in place', async t => {
+  const app = fixture(t);
+  await addKey(app, person);
+  const slots = new Map();
+  app.env.SUMMARY_DISPATCH = { getByName(name) {
+    if (!slots.has(name)) {
+      const state = { next: null };
+      const dispatcher = new SummaryDispatcher({ storage: {
+        async getAlarm() { return state.next; },
+        async setAlarm(at) { state.next = at; }
+      } }, app.env);
+      slots.set(name, { state, dispatcher });
+    }
+    return slots.get(name).dispatcher;
+  } };
+  const insert = app.database.prepare("INSERT INTO inbox(id,created,state,started) VALUES(?,?,'rich-running',?)");
+  insert.run(-1, now(), now());
+  insert.run(-2, now(), now());
+  app.files.set('queued-text', new TextEncoder().encode('文件正文包含完整的测试内容，应当进入摘要流程并生成预期的测试结果。'));
+  await app.message(person, undefined, { caption: '/sum 报告', document: { file_id: 'queued-text', file_name: 'file.txt' } });
+  const queued = app.calls.find(call => call.body?.text === '排队中，前面还有 2 个任务。');
+  assert.ok(queued);
+  assert.ok(!app.calls.some(call => call.method === 'getFile' && call.body.file_id === 'queued-text'));
+  assert.ok([...slots.values()].every(slot => slot.state.next !== null));
+  assert.ok(app.calls.some(call => call.method === 'deleteMessage' && call.body.chat_id === String(person.id)));
+  app.database.prepare('DELETE FROM inbox WHERE id<0').run();
+  const slot = slots.get('0');
+  slot.state.next = null;
+  await slot.dispatcher.alarm();
+  const edit = app.calls.find(call => call.method === 'editMessageText' && call.body.text === '正在处理中…');
+  assert.equal(edit.body.message_id, queued.responseMessageId);
+  assert.match(app.lastText(), /测试摘要/);
+  assert.ok(app.calls.some(call => call.method === 'deleteMessage' && call.body.message_id === queued.responseMessageId));
+  assert.equal(app.row('SELECT sealed FROM inbox ORDER BY id DESC').sealed, null);
+});
+
 test('stores ciphertext with independent nonces and authenticates record purpose and version', async t => {
   const { env } = fixture(t);
   const sealed = await seal(env, 'credential', 'abc', { key: fakeKey });
@@ -566,12 +653,12 @@ test('production upgrades subscriptions using legacy secrets and preserves pendi
   delete app.env.WEBHOOK_SECRET;
   app.env.SYNC_TELEGRAM_WEBHOOK = '1';
   const health = async () => worker.fetch(new Request(`${app.env.PUBLIC_ORIGIN}/health`), app.env, {});
-  assert.deepEqual(await (await health()).json(), { ok: true, webhookReady: false });
+  assert.deepEqual(await (await health()).json(), { ok: true, webhookReady: false, summaryDispatcherReady: false });
   const time = now();
   app.webhook.url = 'https://other.example.test/telegram';
   await app.cron(time);
   assert.ok(!app.calls.some(call => call.method === 'setWebhook'));
-  assert.deepEqual(await (await health()).json(), { ok: true, webhookReady: false, webhookStatus: 'endpoint-mismatch' });
+  assert.deepEqual(await (await health()).json(), { ok: true, webhookReady: false, webhookStatus: 'endpoint-mismatch', summaryDispatcherReady: false });
   app.webhook.url = `${app.env.PUBLIC_ORIGIN}/telegram`;
   await app.cron(time + 180000);
   await app.cron(time + 360000);
@@ -581,7 +668,7 @@ test('production upgrades subscriptions using legacy secrets and preserves pendi
   assert.equal(changes[0].body.drop_pending_updates, false);
   assert.equal(changes[0].body.max_connections, 40);
   assert.ok(changes[0].body.allowed_updates.includes('callback_query'));
-  assert.deepEqual(await (await health()).json(), { ok: true, webhookReady: true });
+  assert.deepEqual(await (await health()).json(), { ok: true, webhookReady: true, summaryDispatcherReady: false });
 });
 
 test('publishes and reads back Telegram shortcuts for each intended audience exactly once', async t => {
@@ -708,10 +795,8 @@ test('selected Source links read only the selected article and reject private de
   await app.message(person, '/sum', { quote: { text: 'Source', position: original.indexOf('Source') }, reply_to_message: {
     text: original, entities: [{ type: 'text_link', offset: original.indexOf('Source'), length: 6, url: article }]
   } });
-  assert.equal(app.row('SELECT state FROM inbox ORDER BY id DESC').state, 'deferred');
-  assert.equal(app.calls.some(call => call.host === 'telegra.ph'), false);
-  assert.equal(app.calls.some(call => call.body?.text === '正在处理中…'), false);
-  await app.cron(now() + 1000);
+  assert.equal(app.row('SELECT state FROM inbox ORDER BY id DESC').state, 'done');
+  assert.ok(app.calls.some(call => call.host === 'telegra.ph'));
   assert.equal(app.calls.some(call => call.body?.text === '正在处理中…'), true);
   const sent = app.calls.filter(call => call.method === 'completions').at(-1).body.messages[1].content;
   assert.ok(sent.includes(visible) && !sent.includes('首段') && !sent.includes('elsewhere'));
@@ -994,7 +1079,9 @@ test('processing notice is sent in the same topic before the summary and deleted
   const start = app.calls.length;
   await app.message(person, '/sum', { chat: group, is_topic_message: true, message_thread_id: 77,
     reply_to_message: { text: '小组周会确定了两个关键里程碑，每项都有清晰负责人和验收时间。' } });
-  const operations = app.calls.slice(start).filter(call => ['sendMessage', 'completions', 'deleteMessage'].includes(call.method));
+  const commandDelete = app.calls.slice(start).find(call => call.method === 'deleteMessage');
+  assert.ok(commandDelete);
+  const operations = app.calls.slice(start).filter(call => call !== commandDelete && ['sendMessage', 'completions', 'deleteMessage'].includes(call.method));
   assert.deepEqual(operations.map(call => call.method), ['sendMessage', 'completions', 'sendMessage', 'deleteMessage']);
   assert.equal(operations[0].body.text, '正在处理中…');
   assert.equal(operations[0].body.message_thread_id, 77);

@@ -66,9 +66,9 @@ export async function takeSession(env, owner: string) {
   return { view: row.view, data: row.sealed ? await openSeal(env, 'session', owner, row.sealed) : null };
 }
 
-export async function newForm(env, owner: string) {
+export async function newForm(env, owner: string, credential: string | null = null) {
   const token = id();
-  await run(env, 'INSERT INTO forms VALUES(?,?,?)', await tag(env, 'form', token), owner, Date.now() + 10 * 60_000);
+  await run(env, 'INSERT INTO forms(id,owner,expires,credential) VALUES(?,?,?,?)', await tag(env, 'form', token), owner, Date.now() + 10 * 60_000, credential);
   return token;
 }
 

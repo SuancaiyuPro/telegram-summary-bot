@@ -24,11 +24,16 @@ export class ModelError extends Error {
   }
 }
 
-async function request(endpoint: string, key: string, body = undefined, nativeGemini = false) {
+async function request(endpoint: string, info, body = undefined, nativeGemini = false) {
   try {
+    const key = info.key;
+    const extra = Object.fromEntries(Object.entries<string>(info.requestHeaders ?? {}).map(([name, value]) => [
+      name === 'authorization' ? 'Authorization' : name, value.replaceAll('{{API_KEY}}', key)
+    ]));
     const response = await fetch(endpoint, {
       method: body ? 'POST' : 'GET',
-      headers: { ...(nativeGemini ? { 'x-goog-api-key': key } : { Authorization: `Bearer ${key}` }), 'Content-Type': 'application/json' },
+      headers: { ...(info.authMode !== 'headers' ? nativeGemini ? { 'x-goog-api-key': key } : { Authorization: `Bearer ${key}` } : {}),
+        ...extra, 'Content-Type': 'application/json' },
       ...(body ? { body: JSON.stringify(body) } : {}),
       cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(body ? 18000 : 4500)
     });
@@ -59,20 +64,20 @@ export async function listCredentialModels(env, row) {
   const info = await storedCredential(env, row);
   const gemini = row.provider === 'gemini';
   const result = gemini
-    ? await request('https://generativelanguage.googleapis.com/v1beta/models?pageSize=500', info.key, undefined, true)
-    : await request(`${endpointOf(env, row.provider, info)}/models`, info.key);
+    ? await request('https://generativelanguage.googleapis.com/v1beta/models?pageSize=500', info, undefined, true)
+    : await request(`${endpointOf(env, row.provider, info)}/models`, info);
   const entries = Array.isArray(result.data) ? result.data : Array.isArray(result.models) ? result.models : [];
   const ids = gemini ? entries.filter(entry => entry?.supportedGenerationMethods?.includes?.('generateContent'))
     .map(entry => typeof entry.name === 'string' ? entry.name.replace(/^models\//, '') : null)
     : entries.map(entry => typeof entry === 'string' ? entry : entry?.id ?? entry?.name);
   return [...new Set<string>(ids
-    .filter(entry => typeof entry === 'string' && modelIdPattern.test(entry) && !entry.includes(info.key)))]
+    .filter(entry => typeof entry === 'string' && modelIdPattern.test(entry) && hideCredentialValues(entry, info) === entry))]
     .sort((left, right) => left.localeCompare(right)).slice(0, 500);
 }
 
 export async function setCredentialModel(env, row, model: string) {
   const info = await storedCredential(env, row);
-  if (typeof model !== 'string' || !modelIdPattern.test(model) || model.includes(info.key)) return false;
+  if (typeof model !== 'string' || !modelIdPattern.test(model) || hideCredentialValues(model, info) !== model) return false;
   const sealed = await seal(env, 'credential', row.id, { ...info, model });
   return changed(await run(env, 'UPDATE credentials SET sealed=?,version=version+1 WHERE id=? AND owner=? AND version=?', sealed, row.id, row.owner, row.version));
 }
@@ -109,7 +114,7 @@ export async function quotaLabel(env, row) {
     const info = await storedCredential(env, row);
     const base = row.provider === 'custom' ? endpointOf(env, row.provider, info) : undefined;
     const target = base ? (balancePath(info.balancePath) ? new URL(info.balancePath, base).href : `${base}/dashboard/billing/credit_grants`) : provider.balance;
-    const data = await request(target, info.key);
+    const data = await request(target, info);
     return balanceFrom(data, row.provider) || '上游未提供可识别的余额';
   } catch {
     return '余额暂不可用';
@@ -143,6 +148,16 @@ export async function reserve(env, row, amount: number, now = Date.now()) {
 
 const maxOutput = 1800;
 
+function hideCredentialValues(text: string, info) {
+  const values = [info.key, ...Object.values<string>(info.requestHeaders ?? {}).flatMap(value => [
+    value.replaceAll('{{API_KEY}}', info.key), value.replace(/^(?:Bearer|Basic)\s+/i, '').replaceAll('{{API_KEY}}', info.key)
+  ])];
+  for (const value of values.filter(value => value && value.length >= 4).sort((a, b) => b.length - a.length)) {
+    text = text.replaceAll(value, '[凭据已隐去]');
+  }
+  return text;
+}
+
 export async function summarize(env, options) {
   const { owner, credential, allowPool, chat, text, kind } = options;
   const config = chat ? (await groupPolicy(env, chat)).effective : botPolicy(env);
@@ -152,15 +167,21 @@ export async function summarize(env, options) {
   let row = personal;
   let reservation;
   const messages = [{ role: 'system', content: await summaryInstruction(env, owner, kind) }, { role: 'user', content: text }];
-  const status = chat ? await one(env, 'SELECT blocked,pool_disabled,present FROM chats WHERE id=?', chat) : null;
+  const status = chat ? await one(env, 'SELECT blocked,pool_disabled,present,member_api_mode,contribution_id FROM chats WHERE id=?', chat) : null;
   if (chat && (!status?.present || status.blocked)) throw new ModelError('blocked');
   const mayShare = allowPool && !status?.pool_disabled && Boolean(chat ? config.groupPool : config.privatePool);
+  const preferred = chat ? status.contribution_id : (await one(env, 'SELECT contribution_id FROM people WHERE id=?', owner))?.contribution_id;
+  if (mayShare && (chat ? kind === 'single' && status.member_api_mode === 'shared' : Boolean(preferred))) row = null;
   if (!row && mayShare) {
-    const shared = await summarizeWithWorkersAi(env, messages, chat);
-    if (shared) return shared;
+    if (!preferred || preferred === 'workers-ai') {
+      const shared = await summarizeWithWorkersAi(env, messages, chat);
+      if (shared) return shared;
+      if (preferred) throw new ModelError('selected_pool');
+    }
+    const selected = preferred ? 'AND id=?' : '';
     const candidates = await all(env, `SELECT * FROM credentials WHERE sharing=1 AND provider<>'custom' AND owner<>?
       AND (? IS NULL OR EXISTS(SELECT 1 FROM chats WHERE id=? AND blocked=0 AND pool_disabled=0))
-      ORDER BY RANDOM() LIMIT 20`, owner, chat ?? null, chat ?? null);
+      ${selected} ORDER BY RANDOM() LIMIT 20`, owner, chat ?? null, chat ?? null, ...(preferred ? [preferred] : []));
     for (const candidate of candidates) {
       const amount = candidate.unit === 'tokens' ? utf8(JSON.stringify(messages)).byteLength + maxOutput + 1024 : 1;
       reservation = await reserve(env, candidate, amount);
@@ -169,6 +190,7 @@ export async function summarize(env, options) {
         break;
       }
     }
+    if (!row && preferred) throw new ModelError('selected_pool');
   }
   if (!row) throw new ModelError(mayShare ? 'no_pool' : 'own_key');
   const current = await one(env, `SELECT * FROM credentials WHERE id=?${reservation ? ' AND sharing=1 AND version=?' : ' AND owner=?'}`, row.id, reservation ? row.version : owner);
@@ -178,14 +200,14 @@ export async function summarize(env, options) {
     if (!status?.present || status.blocked || (reservation && status.pool_disabled)) throw new ModelError('blocked');
   }
   const info = await storedCredential(env, current);
-  const { key, model } = info;
+  const { model } = info;
   if (typeof model !== 'string' || !modelIdPattern.test(model)) throw new ModelError('model_missing');
   const payload = { model, messages, stream: false,
     ...(current.provider === 'deepseek' ? { max_tokens: maxOutput, thinking: { type: 'disabled' } } :
       current.provider === 'openai' || current.provider === 'gemini' ? { max_completion_tokens: maxOutput } : { max_tokens: maxOutput }),
     ...(current.provider === 'openai' && model === 'gpt-5-mini' ? { reasoning_effort: 'minimal' } : {})
   };
-  const result = await request(`${endpointOf(env, current.provider, info)}/chat/completions`, key, payload);
+  const result = await request(`${endpointOf(env, current.provider, info)}/chat/completions`, info, payload);
   const tokens = Number.isSafeInteger(result.usage?.total_tokens) && result.usage.total_tokens >= 0 ? result.usage.total_tokens : null;
   await run(env, `INSERT INTO usage_totals(credential,requests,tokens) SELECT id,1,? FROM credentials WHERE id=?
     ON CONFLICT(credential) DO UPDATE SET requests=requests+1,tokens=tokens+excluded.tokens`, tokens ?? 0, current.id);
@@ -194,10 +216,10 @@ export async function summarize(env, options) {
   }
   const output = result.choices?.[0]?.message?.content;
   if (typeof output !== 'string' || !output.trim()) throw new ModelError('empty');
-  return output.trim().replaceAll(key, '[凭据已隐去]');
+  return hideCredentialValues(output.trim(), info);
 }
 
 export function modelMessage(error) {
-  const messages = { key: 'API Key 无法通过供应商验证。', balance: '供应商余额不足。', provider: '模型供应商暂不可用。', rate: '模型供应商请求过多，请稍后重试。', no_pool: '当前没有可用的贡献 API，请添加自己的 API Key。', own_key: '本次总结需要使用自己的 API Key，请在私聊菜单添加或检查已选 Key。', empty: '模型没有返回可用的摘要。', blocked: '此群聊当前无法执行该总结。', endpoint: '自定义 API 地址不可用，请检查 Base URL。', model_missing: '请在「我的 API」打开这把凭据并选择模型。' };
+  const messages = { key: 'API Key 无法通过供应商验证。', balance: '供应商余额不足。', provider: '模型供应商暂不可用。', rate: '模型供应商请求过多，请稍后重试。', no_pool: '当前没有可用的贡献 API，请添加自己的 API Key。', selected_pool: '指定的贡献 API 当前不可用或额度不足。请改选其他 API，或切回自动选择。', own_key: '本次总结需要使用自己的 API Key，请在私聊菜单添加或检查已选 Key。', empty: '模型没有返回可用的摘要。', blocked: '此群聊当前无法执行该总结。', endpoint: '自定义 API 地址不可用，请检查 Base URL。', model_missing: '请在「我的 API」打开这把凭据并选择模型。' };
   return messages[error?.code] ?? '总结暂时失败，请稍后重试。';
 }

@@ -82,9 +82,9 @@ export async function botReadsGroupMessages(env): Promise<boolean | null> {
   }
 }
 
-export function replyOptions(message) {
+export function replyOptions(message, target: number | null = message.message_id) {
   return {
-    reply_parameters: { message_id: message.message_id, allow_sending_without_reply: true },
+    ...(target ? { reply_parameters: { message_id: target, allow_sending_without_reply: true } } : {}),
     ...(message.is_topic_message && message.message_thread_id ? { message_thread_id: message.message_thread_id } : {})
   };
 }

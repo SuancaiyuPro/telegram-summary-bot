@@ -1,7 +1,7 @@
 import { equalText, openSeal, readJson, seal, tag } from './security.ts';
-import { all, chatTag, identifyChat, one, rememberPerson, run, stmt } from './storage.ts';
-import { adminOf, botAdminStatus, botReadsGroupMessages, replyOptions, send, telegram } from './telegram.ts';
-import { capture, manualSummary, runSchedules } from './summaries.ts';
+import { all, changed, chatTag, identifyChat, one, rememberPerson, run, stmt } from './storage.ts';
+import { adminOf, botAdminStatus, botReadsGroupMessages, send, telegram } from './telegram.ts';
+import { capture, manualSummary, runSchedules, summaryReplyOptions } from './summaries.ts';
 import { intake } from './intake.ts';
 import { handleInput, menu } from './menu.ts';
 import { screen } from './ui.ts';
@@ -10,7 +10,7 @@ import { verifyWebhook, webhookStatus } from './setup-webhook.ts';
 import { commandsReady, syncBotCommands } from './bot-commands.ts';
 import { verifyWorkersAi, workersAiEnabled, workersAiReady } from './workers-ai.ts';
 import { summarySource } from './sources.ts';
-import { recoverProcessingNotices } from './processing-notices.ts';
+import { activateProcessingNotice, deleteCommandMessage, finishProcessingNotice, processingNotice, recoverProcessingNotices, startProcessingNotice } from './processing-notices.ts';
 import { botPolicy, withPolicy } from './policy.ts';
 import { hasFeedbackDraft, isFeedbackView, previewFeedback } from './feedback.ts';
 
@@ -19,6 +19,8 @@ const day = 24 * 60 * minute;
 const groupTypes = new Set(['group', 'supergroup']);
 const legacyRuntime = new WeakMap();
 const isSummary = (command: string) => command === 'sum' || command === 'summary';
+const menuCommands = ['start', 'menu', 'cancel'];
+const queueSlots = 2;
 
 function runtimeEnv(env) {
   if (env.BOT_TOKEN && env.BOT_TOKEN.trim() === env.BOT_TOKEN && env.WEBHOOK_SECRET) return env;
@@ -34,22 +36,33 @@ function commandOf(env, text: string) {
   return match[1].toLowerCase();
 }
 
-async function privateMessage(env, message) {
+function summaryCommandSource(env, message, direct = false) {
+  const imageMb = botPolicy(env).imageMb;
+  if (commandOf(env, message.caption) && !message.text) {
+    const command = message.caption.match(/^\S+(?:[ \t\n]+|$)/)?.[0] ?? '';
+    const caption_entities = (message.caption_entities ?? []).filter(e => e.offset >= command.length)
+      .map(e => ({ ...e, offset: e.offset - command.length }));
+    return summarySource({ ...message, caption: message.caption.slice(command.length), caption_entities }, true, imageMb);
+  }
+  return summarySource(message, direct, imageMb);
+}
+
+async function privateMessage(env, message, hasNotice = false) {
   if (!message.from || message.from.is_bot) return;
   const actor = await rememberPerson(env, message.from, true);
   const context = { env, actor, to: String(message.chat.id) };
-  const command = commandOf(env, message.text);
+  const command = commandOf(env, message.text ?? message.caption);
   const { imageMb } = botPolicy(env);
-  if (['start', 'menu', 'cancel'].includes(command)) return menu(context, 'home');
+  if (menuCommands.includes(command)) return menu(context, 'home');
   if (await hasFeedbackDraft(env, actor)) {
     if (typeof message.text === 'string' && !message.forward_origin) return previewFeedback(context, message.text);
     return screen(context, '请直接输入反馈文字。', [], 'home');
   }
   if (isSummary(command) || message.forward_origin) {
-    return manualSummary(env, actor, message, summarySource(message, Boolean(message.forward_origin), imageMb));
+    return manualSummary(env, actor, message, summaryCommandSource(env, message, Boolean(message.forward_origin)), undefined, isSummary(command), hasNotice);
   }
   const source = summarySource(message, true, imageMb);
-  const summarizeHere = () => manualSummary(env, actor, message, source);
+  const summarizeHere = () => manualSummary(env, actor, message, source, undefined, false, hasNotice);
   if (typeof message.text === 'string' && !message.text.startsWith('/')) return handleInput(context, message.text, summarizeHere);
   if (!message.text && (source.attachment || source.text || source.notes.length)) return summarizeHere();
   return menu(context, 'home');
@@ -67,13 +80,13 @@ async function callback(env, query) {
   }
 }
 
-async function groupMessage(env, message) {
+async function groupMessage(env, message, hasNotice = false) {
   const group = await chatTag(env, message.chat.id);
   const status = await one(env, 'SELECT present,blocked FROM chats WHERE id=?', group);
   if (status?.blocked || status?.present === 0 || !message.from || message.from.is_bot) return;
-  const command = commandOf(env, message.text);
+  const command = commandOf(env, message.text ?? message.caption);
   const to = String(message.chat.id);
-  const reply = replyOptions(message);
+  const reply = summaryReplyOptions(message, true);
   const user = String(message.from.id);
   if (command === 'setup') {
     const limits = botPolicy(env);
@@ -88,7 +101,7 @@ async function groupMessage(env, message) {
   if (isSummary(command)) {
     if (!status) await identifyChat(env, message.chat);
     const actor = await rememberPerson(env, message.from);
-    return manualSummary(env, actor, message, summarySource(message, false, botPolicy(env).imageMb), group);
+    return manualSummary(env, actor, message, summaryCommandSource(env, message), group, true, hasNotice);
   }
 }
 
@@ -142,21 +155,86 @@ async function memberChanged(env, update) {
   ]);
 }
 
-async function processInbox(env, identifier: number, state = 'pending') {
-  const row = await one(env, "UPDATE inbox SET state='running' WHERE id=? AND state=? RETURNING sealed", identifier, state);
+async function processInbox(env, row) {
   if (!row) return;
+  const notice = row.notice_id ? await processingNotice(env, row.notice_id).catch(() => null) : null;
   try {
-    const update = await openSeal(env, 'update', String(identifier), row.sealed);
+    if (notice) await activateProcessingNotice(env, notice).catch(() => {});
+    const update = await openSeal(env, 'update', String(row.id), row.sealed);
     if (update.my_chat_member) await membership(env, update.my_chat_member);
     else if (update.chat_member) await memberChanged(env, update.chat_member);
     else if (update.callback_query) await callback(env, update.callback_query);
-    else if (update.message?.chat?.type === 'private') await privateMessage(env, update.message);
-    else if (update.message) await groupMessage(env, update.message);
+    else if (update.message?.chat?.type === 'private') await privateMessage(env, update.message, Boolean(notice));
+    else if (update.message) await groupMessage(env, update.message, Boolean(notice));
   } catch {
     // Telegram may have accepted an outgoing request before a timeout. Keep a receipt to avoid sending twice.
   } finally {
-    await run(env, "UPDATE inbox SET state='done',sealed=NULL WHERE id=?", identifier);
+    if (notice) await finishProcessingNotice(env, notice).catch(() => {});
+    await run(env, "UPDATE inbox SET state='done',sealed=NULL WHERE id=?", row.id);
   }
+}
+
+async function processPending(env, identifier: number) {
+  const row = await one(env, "UPDATE inbox SET state='running' WHERE id=? AND state='pending' RETURNING id,sealed,notice_id", identifier);
+  if (row) await processInbox(env, row);
+}
+
+async function processRich(env) {
+  const now = Date.now();
+  const row = await one(env, `UPDATE inbox SET state='rich-running',started=? WHERE id=(
+    SELECT id FROM inbox WHERE state IN ('deferred','preparing') AND created>? ORDER BY id LIMIT 1)
+    AND state='deferred'
+    AND (SELECT count(*) FROM inbox WHERE state='rich-running' AND started>?)<?
+    RETURNING id,sealed,notice_id`, now, now - 20 * minute, now - 4 * minute, queueSlots);
+  if (!row) return false;
+  await processInbox(env, row);
+  return true;
+}
+
+async function wakeRich(env) {
+  if (!env.SUMMARY_DISPATCH) return Promise.allSettled(Array.from({ length: queueSlots }, () => processRich(env)));
+  const jobs = Array.from({ length: queueSlots }, (_, slot) => env.SUMMARY_DISPATCH.getByName(String(slot)).fetch('https://dispatcher.internal/wake'));
+  const results = await Promise.allSettled(jobs);
+  if (results.every(item => item.status === 'rejected' || !item.value.ok)) {
+    await Promise.allSettled(Array.from({ length: queueSlots }, () => processRich(env)));
+  }
+}
+
+export class SummaryDispatcher {
+  ctx;
+  env;
+
+  constructor(ctx, env) {
+    this.ctx = ctx;
+    this.env = env;
+  }
+
+  async fetch() {
+    if (await this.ctx.storage.getAlarm() === null) await this.ctx.storage.setAlarm(Date.now());
+    return new Response(null, { status: 204 });
+  }
+
+  async alarm() {
+    const env = await withPolicy(runtimeEnv(this.env));
+    const processed = await processRich(env);
+    const pending = await one(env, "SELECT 1 FROM inbox WHERE state='deferred' AND created>? LIMIT 1", Date.now() - 20 * minute);
+    if (pending && await this.ctx.storage.getAlarm() === null) await this.ctx.storage.setAlarm(Date.now() + (processed ? 0 : 2500));
+  }
+}
+
+async function prepareRich(env, identifier: number, message, isCommand: boolean) {
+  let notice = null;
+  if (botPolicy(env).notice) {
+    const ahead = await one(env, `SELECT count(*) AS total FROM inbox WHERE
+      (state='rich-running' AND started>?) OR (state IN ('deferred','preparing') AND id<? AND created>?)`,
+    Date.now() - 4 * minute, identifier, Date.now() - 20 * minute);
+    if (ahead.total >= queueSlots) {
+      notice = await startProcessingNotice(env, message, `排队中，前面还有 ${ahead.total} 个任务。`, summaryReplyOptions(message, isCommand)).catch(() => null);
+    }
+  }
+  const result = await run(env, "UPDATE inbox SET state='deferred',notice_id=? WHERE id=? AND state='preparing'", notice?.id ?? null, identifier);
+  if (!changed(result) && notice) await finishProcessingNotice(env, notice).catch(() => {});
+  await wakeRich(env);
 }
 
 async function webhook(request: Request, env, context) {
@@ -169,8 +247,8 @@ async function webhook(request: Request, env, context) {
   if (env.SYNC_TELEGRAM_WEBHOOK === '1') context.waitUntil(verifyWebhook(env, Date.now()).catch(() => {}));
   const message = update.message ?? update.edited_message;
   const group = groupTypes.has(message?.chat?.type);
-  const command = commandOf(env, message?.text);
-  const groupCommand = group && !update.edited_message && (command === 'setup' || isSummary(command));
+  const command = commandOf(env, message?.text ?? message?.caption);
+  const groupCommand = group && !update.edited_message && (command === 'setup' || isSummary(command) || menuCommands.includes(command));
   if (group && !groupCommand) await capture(env, message);
   if (groupCommand || update.callback_query || update.my_chat_member || update.chat_member || update.message?.chat?.type === 'private') {
     if (update.callback_query?.id) {
@@ -180,27 +258,40 @@ async function webhook(request: Request, env, context) {
     const privateChat = update.message?.chat?.type === 'private';
     const direct = privateChat && !command && !message.text?.startsWith('/');
     const imageMb = botPolicy(env).imageMb;
-    const source = isSummary(command) ? summarySource(message, false, imageMb)
+    const source = isSummary(command) ? summaryCommandSource(env, message)
       : (direct || (privateChat && message.forward_origin)) ? summarySource(message, true, imageMb) : null;
     let deferred = Boolean(source?.attachment || source?.article?.url);
-    if (deferred && privateChat && message.from?.id) {
+    let feedback = false;
+    if (privateChat && (deferred || isSummary(command)) && message.from?.id) {
       const owner = await tag(env, 'person', message.from.id);
       const session = await one(env, 'SELECT view FROM sessions WHERE owner=? AND expires>?', owner, Date.now());
+      feedback = isFeedbackView(session?.view);
       if (session && (isFeedbackView(session.view) || (direct && !message.forward_origin && typeof message.text === 'string'))) deferred = false;
     }
-    await run(env, 'INSERT OR IGNORE INTO inbox(id,sealed,created,state) VALUES(?,?,?,?)', identifier, await seal(env, 'update', String(identifier), update), Date.now(), deferred ? 'deferred' : 'pending');
-    if (!deferred) context.waitUntil(processInbox(env, identifier).catch(() => {}));
+    const inserted = await run(env, 'INSERT OR IGNORE INTO inbox(id,sealed,created,state) VALUES(?,?,?,?)', identifier, await seal(env, 'update', String(identifier), update), Date.now(), deferred ? 'preparing' : 'pending');
+    if (changed(inserted)) {
+      const remove = Boolean(message?.from?.id && !message.from.is_bot && !feedback &&
+        (groupCommand || privateChat && (isSummary(command) || menuCommands.includes(command) || command === 'setup')));
+      if (remove) context.waitUntil(deleteCommandMessage(env, message).catch(() => {}));
+      const job = deferred ? prepareRich(env, identifier, message, remove) : processPending(env, identifier);
+      context.waitUntil(job.catch(() => {}));
+    }
   }
   return new Response('ok', { headers: { 'Cache-Control': 'no-store' } });
 }
 
 async function scheduled(env, now: number) {
+  await env.DB.batch([
+    stmt(env, "UPDATE inbox SET state='deferred' WHERE state='preparing' AND created<?", now - 10_000),
+    stmt(env, "UPDATE processing_notices SET next_attempt=? WHERE id IN (SELECT notice_id FROM inbox WHERE state='rich-running' AND started<?)", now, now - 4 * minute),
+    stmt(env, "UPDATE inbox SET state='done',sealed=NULL WHERE state='rich-running' AND started<?", now - 4 * minute)
+  ]);
   const [pending, deferred] = await Promise.all([
     all(env, "SELECT id FROM inbox WHERE state='pending' AND created>? ORDER BY id LIMIT 6", now - 20 * minute),
-    all(env, "SELECT id FROM inbox WHERE state='deferred' AND created>? ORDER BY id LIMIT 2", now - 20 * minute)
+    one(env, "SELECT 1 FROM inbox WHERE state='deferred' AND created>? LIMIT 1", now - 20 * minute)
   ]);
   await Promise.allSettled([
-    ...pending.map(row => processInbox(env, row.id)), ...deferred.map(row => processInbox(env, row.id, 'deferred')), runSchedules(env, now), runBroadcasts(env, now),
+    ...pending.map(row => processPending(env, row.id)), deferred && wakeRich(env), runSchedules(env, now), runBroadcasts(env, now),
     verifyWebhook(env, now),
     syncBotCommands(env, now),
     verifyWorkersAi(env, now),
@@ -227,13 +318,13 @@ export default {
     try {
       if (path === '/health' && request.method === 'GET') {
         if (!env.DB || !env.BOT_TOKEN || !env.WEBHOOK_SECRET || !/^[1-9]\d{0,15}$/.test(env.SUPER_ADMIN_ID ?? '') || !env.PUBLIC_ORIGIN) return new Response('unavailable', { status: 503 });
-        await Promise.all([one(env, 'SELECT id FROM people LIMIT 1'), tag(env, 'health', 'ready')]);
+        await Promise.all([one(env, 'SELECT id FROM people LIMIT 1'), one(env, 'SELECT notice_id FROM inbox LIMIT 1'), tag(env, 'health', 'ready')]);
         const [webhook, telegramCommandsReady, freePoolReady] = await Promise.all([
           env.SYNC_TELEGRAM_WEBHOOK === '1' ? webhookStatus(env) : {},
           env.SYNC_BOT_COMMANDS === '1' ? commandsReady(env) : undefined,
           workersAiEnabled(env) ? workersAiReady(env) : undefined
         ]);
-        return Response.json({ ok: true, ...webhook, telegramCommandsReady, workersAiReady: freePoolReady }, { headers: { 'Cache-Control': 'no-store' } });
+        return Response.json({ ok: true, ...webhook, telegramCommandsReady, workersAiReady: freePoolReady, summaryDispatcherReady: Boolean(env.SUMMARY_DISPATCH) }, { headers: { 'Cache-Control': 'no-store' } });
       }
       if (path === '/telegram') return await webhook(request, env, context);
       if (['/key', '/key.js', '/key.css'].includes(path)) return await intake(request, env, path);
