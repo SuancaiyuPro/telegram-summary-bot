@@ -3,6 +3,7 @@ import { clip, telegram } from './telegram.ts';
 import { reserveWorkersAi, workersAiEnabled } from './workers-ai.ts';
 import { botPolicy } from './policy.ts';
 import { extractPersonalMedia, isSummaryRetryable, modelMessage, personalMediaCredential } from './models.ts';
+import { base64 } from './security.ts';
 
 const mib = 1024 * 1024;
 const fileLimitKeys = { text: 'textMb', document: 'documentMb', audio: 'audioMb', image: 'imageMb' } as const;
@@ -104,12 +105,13 @@ function selectedEntities(quote, original) {
 
 export function summarySource(message, direct = false, maxImageMb = 4): Material | null {
   if (direct) return bodyOf(message, maxImageMb);
+  const target = message.reply_to_message ?? message.external_reply;
   const quote = message.quote ?? message.external_reply?.quote;
   if (typeof quote?.text === 'string' && quote.text.trim()) {
     const article = articleReference(quote.text, selectedEntities(quote, message.reply_to_message));
-    return { text: quote.text.trim(), type: '引用片段', article: article ?? undefined, notes: [] };
+    const notes = target && bodyOf(target, maxImageMb).attachment ? ['当前选择了附言片段。要解析附件，请回复整条原消息后发送 /sum。'] : [];
+    return { text: quote.text.trim(), type: '引用片段', article: article ?? undefined, notes };
   }
-  const target = message.reply_to_message ?? message.external_reply;
   if (!target) return null;
   const source = bodyOf(target, maxImageMb);
   if (target.media_group_id) source.notes.push('本次只读取了选中的相册项目。');
@@ -146,14 +148,6 @@ function decodeText(bytes: ArrayBuffer, textLimit: number) {
   throw new SourceError('文件文本编码无法识别。');
 }
 
-function base64(bytes: ArrayBuffer) {
-  const array = new Uint8Array(bytes);
-  if (typeof array.toBase64 === 'function') return array.toBase64();
-  const chunks = [];
-  for (let offset = 0; offset < array.length; offset += 24576) chunks.push(btoa(String.fromCharCode(...array.subarray(offset, offset + 24576))));
-  return chunks.join('');
-}
-
 async function attachmentText(env, attachment: Attachment, sharedMediaBlock: string | null, chat?: string, personal = null) {
   const policy = botPolicy(env);
   if (!policy[fileSwitchKeys[attachment.kind]]) throw new SourceError('管理员已暂停这个类型的附件解析。');
@@ -164,7 +158,7 @@ async function attachmentText(env, attachment: Attachment, sharedMediaBlock: str
   const bytes = await download(env, attachment);
   if (personal) return extractPersonalMedia(env, personal, attachment.kind === 'audio'
     ? { kind: 'audio', bytes, mime: attachment.mime, name: attachment.name }
-    : { kind: 'image', dataUrl: `data:${attachment.mime};base64,${base64(bytes)}` });
+    : { kind: 'image', bytes, mime: attachment.mime });
   if (attachment.kind === 'text') return decodeText(bytes, policy.maxInput);
   if (attachment.kind === 'document') {
     if (typeof env.AI?.toMarkdown !== 'function') throw new Error('document_converter_unavailable');

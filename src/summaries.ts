@@ -164,7 +164,7 @@ export async function manualSummary(env, owner: string, message, source: Materia
   if (!source) return send(env, to, '请回复或引用要总结的消息并发送 /sum，也可以在私聊发送原文、公开链接或附件。', reply);
   const tooShort = `内容不足 ${config.minText} 字，无法总结。`;
   if (!source.article && !source.attachment && source.text && ['文字', '引用片段'].includes(source.type) && size(source.text) < config.minText) {
-    return send(env, to, tooShort, reply);
+    return send(env, to, [tooShort, ...source.notes].join('\n'), reply);
   }
   const now = Date.now();
   let notice: Awaited<ReturnType<typeof startProcessingNotice>> = null;
