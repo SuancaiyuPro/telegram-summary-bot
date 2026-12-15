@@ -497,14 +497,18 @@ test('a stalled rich job issues a retry notice and clears stale encrypted input'
   assert.equal(app.row('SELECT sealed FROM inbox WHERE id=?', identifier).sealed, null);
 });
 
-test('a configured personal credential handles images and voice under group density limits', async t => {
+test('a configured non-default personal credential handles images and voice under group density limits', async t => {
   const app = fixture(t);
+  await addKey(app, person, 'sample-text-only-key');
   await addKey(app, person, fakeKey, { provider: 'openai', model: 'gpt-5-mini', requestHeaders: 'X-Test-Project: personal' });
-  const key = app.row('SELECT id FROM credentials').id;
+  const { id: key, preferred } = app.row("SELECT id,preferred FROM credentials WHERE provider='openai'");
+  assert.equal(preferred, 0);
   await app.callback(person, `keyvision:${key}`);
   await app.message(person, 'my-vision-model');
   await app.callback(person, `keyaudio:${key}`);
   await app.message(person, 'whisper-1');
+  assert.match(app.lastText(), /图片模型 · my-vision-model（生效中）/);
+  assert.match(app.lastText(), /语音模型 · whisper-1（生效中）/);
   const chat = await identifyChat(app.env, group, true);
   app.database.prepare("INSERT INTO group_policy(group_id,key,value) VALUES(?,'densityChars',20)").run(chat);
   const caption = '群聊正在讨论项目交付和活动安排，请对下面的主要内容进行识别。';
@@ -526,6 +530,73 @@ test('a configured personal credential handles images and voice under group dens
   assert.match(summary.body.messages[1].content, /语音中讨论了四月活动/);
   assert.equal(summary.authorization, `Bearer ${fakeKey}`);
   assert.equal(app.row('SELECT requests FROM usage_totals WHERE credential=?', key).requests, 4);
+  assert.equal(app.row('SELECT count(*) AS total FROM usage_totals').total, 1);
+});
+
+test('Gemini uses native image and Ogg audio input and does not upload an attachment when only its caption is selected', async t => {
+  const app = fixture(t);
+  await addKey(app, person, fakeKey, { provider: 'gemini', model: 'gemini-summary', requestHeaders: 'X-Test-Project: personal' });
+  const key = app.row('SELECT id FROM credentials').id;
+  await app.callback(person, `keyvision:${key}`);
+  await app.message(person, 'gemini-vision');
+  await app.callback(person, `keyaudio:${key}`);
+  assert.match(app.lastText(), /支持音频输入并输出文字/);
+  await app.message(person, 'models/gemini-audio');
+  const image = Uint8Array.of(255, 216, 255, 219);
+  const audio = new TextEncoder().encode('OggS data');
+  const photo = { caption: '测试附言', photo: [{ file_id: 'project-photo' }] };
+  app.files.set('project-photo', image);
+  app.files.set('project-voice', audio);
+  await app.message(person, '/sum', { reply_to_message: photo, quote: { text: photo.caption, position: 0 } });
+  assert.match(app.lastText(), /回复整条原消息/);
+  assert.ok(!app.calls.some(call => call.method === 'getFile'));
+  const expected = [
+    { model: 'gemini-vision', data: image, mimeType: 'image/jpeg', message: photo, text: '图片内容包含待办事项和验收要求。' },
+    { model: 'gemini-audio', data: audio, mimeType: 'audio/ogg',
+      message: { voice: { file_id: 'project-voice', mime_type: 'audio/ogg; codecs=opus', duration: 25 } }, text: '录音内容讨论了活动的各项安排。' }
+  ];
+  for (const item of expected) {
+    const path = `/v1beta/models/${item.model}:generateContent`;
+    app.pages.set(`https://generativelanguage.googleapis.com${path}`, { text: JSON.stringify({
+      candidates: [{ content: { parts: [{ text: 'private thought', thought: true }, { text: item.text }] } }],
+      usageMetadata: { totalTokenCount: 12 }
+    }) });
+    await app.message(person, '/sum', { reply_to_message: item.message });
+    const call = app.calls.find(call => call.path === path);
+    assert.equal(call.geminiKey, fakeKey);
+    assert.equal(call.authorization, undefined);
+    assert.equal(call.headers['x-test-project'], 'personal');
+    assert.equal(call.redirect, 'error');
+    assert.deepEqual(call.body.contents[0].parts.find(part => part.inlineData).inlineData, { mimeType: item.mimeType, data: Buffer.from(item.data).toString('base64') });
+    const summary = app.calls.filter(call => call.method === 'completions').at(-1);
+    assert.equal(summary.body.model, 'gemini-summary');
+    assert.ok(summary.body.messages[1].content.includes(item.text));
+    assert.ok(!summary.body.messages[1].content.includes('private thought'));
+  }
+  assert.ok(!app.calls.some(call => call.method === 'transcriptions'));
+  assert.deepEqual({ ...app.row('SELECT requests,tokens FROM usage_totals WHERE credential=?', key) }, { requests: 4, tokens: 38 });
+});
+
+test('relay media incompatibilities give a safe actionable error without sending the attachment through shared AI', async t => {
+  const app = fixture(t);
+  await addKey(app, person, fakeKey, { provider: 'custom', model: 'relay-summary', baseUrl: 'https://relay.example.org/v1', requestHeaders: 'X-API-Key: {{API_KEY}}', authMode: 'headers' });
+  const key = app.row('SELECT id FROM credentials').id;
+  await app.callback(person, `keyaudio:${key}`);
+  await app.message(person, 'relay-whisper');
+  app.files.set('relay-voice', new TextEncoder().encode('OggS data'));
+  app.pages.set('https://relay.example.org/v1/audio/transcriptions', { text: `raw provider body ${fakeKey}`, status: 415 });
+  let sharedCalls = 0;
+  app.env.AI = { run: () => { sharedCalls++; } };
+  await app.message(person, undefined, { voice: { file_id: 'relay-voice', duration: 15 } });
+  const call = app.calls.find(call => call.method === 'transcriptions');
+  assert.equal(call.host, 'relay.example.org');
+  assert.equal(call.headers['x-api-key'], fakeKey);
+  assert.equal(call.authorization, undefined);
+  assert.equal(call.redirect, 'error');
+  assert.equal(sharedCalls, 0);
+  assert.match(app.lastText(), /自有 API 解析附件失败。服务商拒绝了附件请求/);
+  assert.ok(!app.lastText().includes(fakeKey));
+  assert.ok(!app.lastText().includes('raw provider body'));
 });
 
 test('stores ciphertext with independent nonces and authenticates record purpose and version', async t => {

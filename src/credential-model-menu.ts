@@ -1,5 +1,6 @@
 import { modelIdPattern } from './api-endpoints.ts';
-import { listCredentialModels, modelMessage, providers, quotaLabel, setCredentialModel, storedCredential } from './models.ts';
+import { listCredentialModels, modelMessage, personalMediaCredential, providers, quotaLabel, setCredentialModel, storedCredential } from './models.ts';
+import { botPolicy } from './policy.ts';
 import { id } from './security.ts';
 import { one, setSession, takeSession } from './storage.ts';
 import { redact } from './summaries.ts';
@@ -57,16 +58,34 @@ function modelPrompt(context, row, retry = false) {
 
 async function mediaPage(context, row, notice = '') {
   const info = await storedCredential(context.env, row);
+  const policy = botPolicy(context.env);
+  const [image, audio] = await Promise.all([
+    personalMediaCredential(context.env, context.actor, 'image'),
+    personalMediaCredential(context.env, context.actor, 'audio')
+  ]);
   const rows = [
     [button('设置图片模型', `keyvision:${row.id}`), button('设置语音转写模型', `keyaudio:${row.id}`)]
   ];
   if (info.visionModel) rows.push([button('停用图片识别', `keyvisionoff:${row.id}`)]);
   if (info.transcriptionModel) rows.push([button('停用语音转写', `keyaudiooff:${row.id}`)]);
-  return screen(context, `${notice ? `${notice}\n\n` : ''}自有附件解析\n图片模型 · ${info.visionModel ?? '未配置'}\n语音模型 · ${info.transcriptionModel ?? '未配置'}\n将这把 API 设为默认后，支持的附件会用它解析并总结，消耗你的 API 额度。`, rows, `key:${row.id}`);
+  const status = (model, selected, enabled) => {
+    if (!model) return '未配置';
+    const state = !enabled ? '管理员已暂停' : selected?.row.id !== row.id ? '由另一把自有 API 处理'
+      : !info.model ? '待设置摘要模型' : '生效中';
+    return `${redact(model)}（${state}）`;
+  };
+  return screen(context, [
+    notice, '自有附件解析',
+    `图片模型 · ${status(info.visionModel, image, policy.images)}`,
+    `语音模型 · ${status(info.transcriptionModel, audio, policy.audio)}`,
+    '优先使用已配置对应附件模型的默认 API，其次使用最早添加且已配置该类型模型的自有 API。附件解析和摘要均消耗同一把 API 的额度。'
+  ].filter(Boolean).join('\n'), rows, `key:${row.id}`);
 }
 
 function mediaPrompt(context, row, field, retry = false) {
-  const hint = field === 'visionModel' ? '输入支持图片输入的模型 ID。' : '输入支持音频转写的模型 ID，例如 whisper-1。服务商需支持 audio/transcriptions。';
+  const hint = field === 'visionModel' ? '输入支持图片输入的模型 ID。' : row.provider === 'gemini'
+    ? '输入 Gemini 中支持音频输入并输出文字的模型 ID。'
+    : '输入服务商提供的语音转写模型 ID。服务商需支持 audio/transcriptions，并支持你发送的音频格式。';
   return prompt(context, 'credential-media-input', { key: row.id, version: row.version, field },
     retry ? `模型 ID 无效，请重新输入。\n${hint}` : hint, `keymedia:${row.id}`);
 }

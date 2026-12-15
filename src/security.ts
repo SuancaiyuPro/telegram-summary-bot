@@ -11,13 +11,12 @@ function from64(value: string) {
   return Uint8Array.from(atob(value), character => character.charCodeAt(0));
 }
 
-function to64(value: ArrayBuffer | Uint8Array) {
+export function base64(value: ArrayBuffer | Uint8Array) {
   const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
-  let binary = '';
-  for (let offset = 0; offset < bytes.length; offset += 8192) {
-    binary += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
-  }
-  return btoa(binary);
+  if (typeof bytes.toBase64 === 'function') return bytes.toBase64();
+  const chunks = [];
+  for (let offset = 0; offset < bytes.length; offset += 24576) chunks.push(btoa(String.fromCharCode(...bytes.subarray(offset, offset + 24576))));
+  return chunks.join('');
 }
 
 function keys(env) {
@@ -57,7 +56,7 @@ export async function seal(env, purpose: string, record: string, value) {
   const { active, encryption } = await keys(env);
   const nonce = crypto.getRandomValues(new Uint8Array(12));
   const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce, additionalData: utf8(JSON.stringify([purpose, record, active])) }, encryption.get(active), utf8(JSON.stringify(value)));
-  return `${active}.${to64(nonce)}.${to64(ciphertext)}`;
+  return `${active}.${base64(nonce)}.${base64(ciphertext)}`;
 }
 
 export async function openSeal(env, purpose: string, record: string, sealed: string) {
