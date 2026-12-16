@@ -60,6 +60,7 @@ function fixture(t) {
   const status = new Map();
   const files = new Map();
   const pages = new Map();
+  const imageResults = [];
   const faults = { deleteRateLimits: 0, botMemberError: 0, botListedAsAdmin: false, adminListError: 0, fullGroupRead: false, feedbackDeliveryError: 0, completionTimeouts: 0 };
   const webhook = { url: `${env.PUBLIC_ORIGIN}/telegram`, allowed_updates: ['message'], max_connections: 40 };
   const commandLists = new Map();
@@ -85,6 +86,7 @@ function fixture(t) {
         return new Response(null, { status: 504 });
       }
       if (method === 'completions' && body.messages.some(message => Array.isArray(message.content))) {
+        if (imageResults.length) return Response.json(imageResults.shift());
         return Response.json({ choices: [{ message: { content: '图片里显示项目列表和每个阶段的验收日期。' } }], usage: { total_tokens: 5 } });
       }
       return Response.json({ choices: [{ message: { content: body.messages[0].content.includes('时间戳')
@@ -159,7 +161,7 @@ function fixture(t) {
     const data = { token, initData: initData(env.BOT_TOKEN, who), key, provider: 'deepseek', label: 'Test summary key', model: '', ...extra };
     return worker.fetch(new Request(`${env.PUBLIC_ORIGIN}/key`, { method: 'POST', headers: { Origin: env.PUBLIC_ORIGIN, 'Content-Type': 'application/json' }, body: JSON.stringify(data) }), env, {});
   }
-  return { database, env, calls, status, webhook, files, pages, faults, update, message, callback, cron, row, lastText, form, buttons };
+  return { database, env, calls, status, webhook, files, pages, faults, imageResults, update, message, callback, cron, row, lastText, form, buttons };
 }
 
 function initData(token, user, time = Math.floor(now() / 1000)) {
@@ -575,6 +577,45 @@ test('Gemini uses native image and Ogg audio input and does not upload an attach
   }
   assert.ok(!app.calls.some(call => call.method === 'transcriptions'));
   assert.deepEqual({ ...app.row('SELECT requests,tokens FROM usage_totals WHERE credential=?', key) }, { requests: 4, tokens: 38 });
+});
+
+test('an image result truncated before any answer is retried once on the same personal API', async t => {
+  const app = fixture(t);
+  let sharedCalls = 0;
+  app.env.WORKERS_AI_POOL = '1';
+  app.env.AI = { run: () => { sharedCalls++; } };
+  await addKey(app, person, fakeKey, { provider: 'custom', model: 'relay-summary', baseUrl: 'https://relay.example.org/v1' });
+  const key = app.row('SELECT id FROM credentials').id;
+  await app.callback(person, `keyvision:${key}`);
+  await app.message(person, 'relay-image');
+  const photo = { photo: [{ file_id: 'long-table' }] };
+  app.files.set('long-table', Uint8Array.of(255, 216, 255, 219));
+  const length = { choices: [{ finish_reason: 'length', message: { content: null, reasoning_content: 'private reasoning' } }], usage: { total_tokens: 40 } };
+  app.imageResults.push(length, { choices: [{ message: { content: [
+    { type: 'reasoning', text: 'private reasoning' }, { type: 'text', text: '表格比较四组吞吐和延迟测试数据。' }
+  ] } }], usage: { total_tokens: 9 } });
+  await app.message(person, undefined, photo);
+  const requests = () => app.calls.filter(call => call.body?.model === 'relay-image');
+  const [first, retry] = requests();
+  assert.equal(requests().length, 2);
+  assert.match(first.body.messages[0].content, /不要逐格抄录长表格/);
+  assert.match(retry.body.messages[0].content, /最多五条/);
+  assert.ok(retry.body.max_tokens > first.body.max_tokens);
+  assert.equal(retry.host, first.host);
+  assert.equal(retry.authorization, first.authorization);
+  assert.deepEqual(retry.body.messages[1], first.body.messages[1]);
+  assert.equal(app.calls.filter(call => call.method === 'getFile').length, 1);
+  const summary = app.calls.find(call => call.body?.model === 'relay-summary');
+  assert.match(summary.body.messages[1].content, /四组吞吐和延迟/);
+  assert.doesNotMatch(summary.body.messages[1].content, /private reasoning/);
+  assert.deepEqual({ ...app.row('SELECT requests,tokens FROM usage_totals WHERE credential=?', key) }, { requests: 3, tokens: 56 });
+
+  app.imageResults.push(length, length);
+  await app.message(person, undefined, photo);
+  assert.equal(requests().length, 4);
+  assert.equal(app.calls.filter(call => call.body?.model === 'relay-summary').length, 1);
+  assert.equal(sharedCalls, 0);
+  assert.match(app.lastText(), /图片模型重试后仍达到输出上限/);
 });
 
 test('relay media incompatibilities give a safe actionable error without sending the attachment through shared AI', async t => {
@@ -1050,6 +1091,39 @@ test('forwards supported files and sends captions, document text, image observat
   assert.match(ai.at(-1).payload.messages[1].content[0].image_url.url, /^data:image\/jpeg;base64,/);
   assert.ok(!app.calls.some(call => call.body?.file_id === 'whole-video'));
   assert.match(app.lastText(), /仅根据封面或缩略图及附言/);
+});
+
+test('shared vision disables thinking and reserves quota for each image attempt', async t => {
+  const app = fixture(t);
+  await addKey(app, person);
+  app.env.WORKERS_AI_POOL = '1';
+  const calls = [];
+  app.env.AI = {
+    async run(model, payload) {
+      calls.push({ model, payload });
+      if (calls.length === 2) {
+        return { choices: [{ message: { content: '' } }], response: '截图里列出了吞吐测试的四组结果。' };
+      }
+      return { choices: [{ finish_reason: 'length', message: { content: '', reasoning: 'private reasoning' } }] };
+    }
+  };
+  app.files.set('long-shared-table', Uint8Array.of(255, 216, 255, 219));
+  const photo = { photo: [{ file_id: 'long-shared-table' }] };
+  await app.message(person, undefined, photo);
+  assert.equal(calls.length, 2);
+  assert.ok(calls.every(call => call.model === '@cf/google/gemma-4-26b-a4b-it' && call.payload.chat_template_kwargs.enable_thinking === false));
+  assert.ok(calls[1].payload.max_completion_tokens > calls[0].payload.max_completion_tokens);
+  assert.match(calls[1].payload.messages[0].content, /最多五条/);
+  const summary = app.calls.find(call => call.method === 'completions');
+  assert.match(summary.body.messages[1].content, /吞吐测试的四组结果/);
+  assert.doesNotMatch(summary.body.messages[1].content, /private reasoning/);
+  assert.equal(app.row('SELECT estimated_neurons FROM workers_ai_usage').estimated_neurons, 400);
+
+  app.database.prepare("INSERT INTO bot_policy(key,value) VALUES('aiDaily',600)").run();
+  await app.message(person, undefined, photo);
+  assert.equal(calls.length, 3);
+  assert.equal(app.row('SELECT estimated_neurons FROM workers_ai_usage').estimated_neurons, 600);
+  assert.match(app.lastText(), /图片模型达到输出上限/);
 });
 
 test('group share bans preserve captions without downloading or calling shared media AI', async t => {
